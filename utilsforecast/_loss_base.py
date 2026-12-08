@@ -14,7 +14,9 @@ sorting. Reading order:
 
 from __future__ import annotations
 
+import os
 import reprlib
+import sys
 from abc import ABC, abstractmethod
 from dataclasses import dataclass
 from functools import partial
@@ -85,6 +87,10 @@ class Loss(ABC):
         ratio: the loss divides, so it accepts `zero_division`.
         mask_by_component: a missing prediction masks only the components it
             makes null, not the whole row (`mqloss`: one component per quantile).
+            Requires components that propagate null from a missing prediction:
+            arithmetic does, comparisons and horizontals that ignore nulls (on
+            a mix of null and valid inputs) do not. `g.n_valid` then counts
+            rows where any component is valid.
 
     Hooks (only `_rows` is required):
         `_validate(df, cols, ctx, params)`: raise on bad data before anything runs.
@@ -652,6 +658,17 @@ class _FunctionLoss(Loss):
 # ---------------------------------------------------------------------------
 # 4. Helpers
 # ---------------------------------------------------------------------------
+
+
+def _external_stacklevel() -> int:
+    """`stacklevel` that points a warning at the first frame outside this package."""
+    package = os.path.dirname(__file__) + os.sep
+    frame = sys._getframe(1)  # the function calling `warnings.warn`
+    level = 1
+    while frame.f_back is not None and frame.f_code.co_filename.startswith(package):
+        frame = frame.f_back
+        level += 1
+    return level
 
 
 def _get_group_cols(df: Any, id_col: str, cutoff_col: str) -> list[str]:

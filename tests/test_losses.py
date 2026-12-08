@@ -23,6 +23,14 @@ def pd_vs_pl(pd_df, pl_df, models):
     )
 
 
+def _assert_null(value, engine):
+    """A missing loss value: NaN on pandas, null on polars."""
+    if engine == "polars":
+        assert value is None
+    else:
+        assert np.isnan(value)
+
+
 # @pytest.fixture(scope="module")
 def setup_series(engine):
     models = ["model0", "model1"]
@@ -322,7 +330,7 @@ def test_smape_handles_zero_and_missing_forecasts(engine):
 
     np.testing.assert_allclose(values["partial"], expected_partial)
     np.testing.assert_allclose(values["zero"], 1 / 21)
-    assert values["missing"] is None or np.isnan(values["missing"])
+    _assert_null(values["missing"], engine)
 
 
 @pytest.mark.parametrize("engine", ["pandas", "polars"])
@@ -1122,12 +1130,14 @@ def test_volatility_warning_points_at_caller():
 
     df = volatility_df("pandas", [[10.0, 10.0]] * 4, h=2, y=10.0)
     df = df[df["cutoff"] != 2]
+    df = df.assign(**{"model-lo-80": df["model"], "model-hi-80": df["model"]})
     with pytest.warns(UserWarning, match="not evenly spaced") as record:
         ufl.forecast_percentage_change(df, ["model"])
         ufl.excess_volatility(df, {"model": ["model"]}, quantiles=np.array([0.5]))
         evaluate(df, [ufl.forecast_percentage_change])
+        evaluate(df, [ufl.excess_volatility], level=[80])
     uneven = [w for w in record if "not evenly spaced" in str(w.message)]
-    assert len(uneven) == 3
+    assert len(uneven) == 4
     assert {w.filename for w in uneven} == {__file__}
 
 
@@ -1150,7 +1160,7 @@ def test_smape_zero_division(engine):
 
         df = pl.from_pandas(df)
     default = nw.from_native(ufl.smape(df, ["model"]))["model"].item()
-    assert default is None or np.isnan(default)
+    _assert_null(default, engine)
     filled = nw.from_native(ufl.smape(df, ["model"], zero_division=0.0))
     assert filled["model"].item() == 0.0
 
@@ -1359,7 +1369,7 @@ def test_scaled_crps_zero_division(engine):
     df = _maybe_pl(df, engine)
     models = {"m": ["q10", "q90"]}
     res = nw.from_native(ufl.scaled_crps(df, models, [0.1, 0.9]))["m"].item()
-    assert res is None or np.isnan(res)
+    _assert_null(res, engine)
     res = ufl.scaled_crps(df, models, [0.1, 0.9], zero_division=0.0)
     assert nw.from_native(res)["m"].item() == 0.0
 
@@ -1412,7 +1422,8 @@ def test_mase_zero_scale_is_null(engine, loss):
     # a constant train series has a zero seasonal naive error: null, was inf
     df, train = _scaled_frames(engine, [3.0] * 8)
     res = nw.from_native(loss(df=df, train_df=train))["m"].to_list()
-    assert all(v is None or np.isnan(v) for v in res)
+    for v in res:
+        _assert_null(v, engine)
     res = nw.from_native(loss(df=df, train_df=train, zero_division=0.0))
     assert res["m"].to_list() == [0.0, 0.0]
 
@@ -1421,7 +1432,8 @@ def test_mase_zero_scale_is_null(engine, loss):
 def test_spis_zero_scale_is_null(engine):
     df, train = _scaled_frames(engine, [0.0] * 8)
     res = nw.from_native(ufl.spis(df, ["m"], train))["m"].to_list()
-    assert all(v is None or np.isnan(v) for v in res)
+    for v in res:
+        _assert_null(v, engine)
 
 
 @pytest.mark.parametrize("engine", ["pandas", "polars"])
@@ -1433,7 +1445,7 @@ def test_spis_all_missing_is_null(engine):
         m=nw.when(nw.col("unique_id") == "a").then(None).otherwise(nw.col("m"))
     ).to_native()
     res = nw.from_native(ufl.spis(df, ["m"], train))["m"].to_list()
-    assert res[0] is None or np.isnan(res[0])
+    _assert_null(res[0], engine)
     np.testing.assert_allclose(res[1], 3 / 3.5)
 
 
@@ -1444,3 +1456,56 @@ def test_zero_scale_fill_is_used_as_is(engine, loss):
     df, train = _scaled_frames(engine, [3.0] * 8)
     res = loss(df, ["m"], 1, train, zero_division=4.0)
     assert nw.from_native(res)["m"].to_list() == [4.0, 4.0]
+
+
+@pytest.mark.parametrize("engine", ["pandas", "polars"])
+@pytest.mark.parametrize("loss", ["mqloss", "scaled_mqloss"])
+def test_mqloss_quantiles_must_match_columns(engine, loss):
+    df, train = _scaled_frames(engine, [1.0, 2.0, 4.0, 7.0] * 2)
+    df = nw.from_native(df).with_columns(q10=nw.col("m"), q90=nw.col("m")).to_native()
+    kwargs = {"seasonality": 1, "train_df": train} if loss == "scaled_mqloss" else {}
+    with pytest.raises(ValueError, match="2 quantiles.*'m' has 3 columns"):
+        getattr(ufl, loss)(
+            df, {"m": ["q10", "m", "q90"]}, quantiles=np.array([0.1, 0.9]), **kwargs
+        )
+
+
+@pytest.mark.parametrize("engine", ["pandas", "polars"])
+def test_excess_volatility_models_sharing_columns(engine):
+    # the old code raised DuplicateError when two models shared a column
+    forecasts = [[10.0, 12.0, 9.0], [11.0, 8.0, 10.0], [9.0, 13.0, 10.0]]
+    df = volatility_df("pandas", forecasts, h=3, y=10.0)
+    df = df.assign(lo=df["model"] - 1, hi=df["model"] + 2)
+    if engine == "polars":
+        import polars as pl
+
+        df = pl.from_pandas(df)
+    quantiles = np.array([0.25, 0.75])
+    models = {"a": ["lo", "model"], "b": ["model", "hi"]}
+    together = nw.from_native(ufl.excess_volatility(df, models, quantiles))
+    for name, cols in models.items():
+        alone = nw.from_native(ufl.excess_volatility(df, {name: cols}, quantiles))
+        np.testing.assert_allclose(
+            together[name].to_numpy(), alone[name].to_numpy(), equal_nan=True
+        )
+
+
+@pytest.mark.parametrize("engine", ["pandas", "polars"])
+def test_excess_volatility_skipna_false(engine):
+    # y at d4 is missing: only cutoff 2 revises a forecast of d4
+    forecasts = [[10.0, 12.0, 9.0], [11.0, 8.0, 10.0], [9.0, 13.0, 10.0]]
+    df = volatility_df("pandas", forecasts, h=3, y=10.0)
+    df.loc[df["ds"] == 4, "y"] = np.nan
+    if engine == "polars":
+        import polars as pl
+
+        df = pl.from_pandas(df)
+    models, quantiles = {"model": ["model"]}, np.array([0.5])
+    default = nw.from_native(ufl.excess_volatility(df, models, quantiles))
+    strict = nw.from_native(ufl.excess_volatility(df, models, quantiles, skipna=False))
+    assert default["cutoff"].to_list() == strict["cutoff"].to_list() == [0, 1, 2]
+    _assert_null(default["model"][0], engine)
+    _assert_null(strict["model"][0], engine)
+    assert strict["model"][1] == pytest.approx(default["model"][1])
+    assert not np.isnan(default["model"][2])
+    _assert_null(strict["model"][2], engine)

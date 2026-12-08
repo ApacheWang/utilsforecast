@@ -44,6 +44,7 @@ from ._loss_base import (
     InSampleMean,
     Loss,
     SeasonalNaive,
+    _external_stacklevel,
     _get_group_cols,  # noqa: F401  (kept importable from here)
     safe_div,
 )
@@ -931,6 +932,15 @@ class MQLoss(Loss):
             quantiles=quantiles,
         )
 
+    def _validate(self, df, cols, ctx, params):  # noqa: ARG002
+        n = len(params["quantiles"])
+        for model, pred_cols in cols.items():
+            if len(pred_cols) != n:
+                raise ValueError(
+                    f"Got {n} quantiles, but model {model!r} has "
+                    f"{len(pred_cols)} columns: {pred_cols}."
+                )
+
     def _rows(self, y, pred, params):
         # one component per quantile, each averaged over its own valid rows
         quantiles = np.asarray(params["quantiles"])
@@ -952,6 +962,7 @@ class ScaledMQLoss(Loss):
     name = "scaled_mqloss"
     input_kind = "quantiles"
     mask_by_component = True
+    _validate = MQLoss._validate
     _rows = MQLoss._rows
     needs_train = True
     ratio = True
@@ -1361,7 +1372,7 @@ class Linex(Loss):
         *,
         skipna: bool = _DEFAULT,
     ) -> IntoDataFrameT:
-        """Linex Loss (Linear Exponential)
+        r"""Linex Loss (Linear Exponential)
 
         The Linex loss penalizes over- and under-forecasting
         asymmetrically depending on the parameter a.
@@ -1478,7 +1489,7 @@ def _warn_uneven_cutoffs(
             f"{uneven[:3]}), so some revisions span more than one step. Each forecast "
             "is compared with the next available cutoff on the dates both forecast.",
             UserWarning,
-            stacklevel=7,
+            stacklevel=_external_stacklevel(),
         )
 
 

@@ -630,3 +630,58 @@ def test_get_group_cols_lives_in_loss_base():
     import utilsforecast._loss_base as base
 
     assert ufl._get_group_cols is base._get_group_cols
+
+
+class _PerQuantile(Loss):
+    name = "per_quantile"
+    input_kind = "quantiles"
+    mask_by_component = True
+
+    def __call__(self, df, models, *, skipna=_DEFAULT):
+        return self._call(
+            df,
+            models,
+            id_col="unique_id",
+            target_col="y",
+            cutoff_col="cutoff",
+            skipna=skipna,
+        )
+
+    def _rows(self, y, pred, params):  # noqa: ARG002
+        return {f"q{i}": (y - p).abs() for i, p in enumerate(pred)}
+
+    def _finalize(self, g, params):  # noqa: ARG002
+        return nw.mean_horizontal(g["q0"], g["q1"])
+
+
+class _PerQuantileNValid(_PerQuantile):
+    name = "per_quantile_n_valid"
+
+    def _finalize(self, g, params):  # noqa: ARG002
+        return g.n_valid.cast(nw.Float64)
+
+
+@pytest.mark.parametrize("engine", ["pandas", "polars"])
+def test_mask_by_component(engine):
+    # p1 is all missing, p0 misses one row: each component keeps its own rows
+    df = pd.DataFrame(
+        {
+            "unique_id": ["a"] * 3,
+            "y": [1.0, 1.0, 1.0],
+            "p0": [2.0, 3.0, np.nan],
+            "p1": [np.nan] * 3,
+        }
+    )
+    df = df if engine == "pandas" else _pl(df)
+    models = {"m": ["p0", "p1"]}
+    res = _to_pd(_PerQuantile()(df, models))
+    assert res["m"].iloc[0] == pytest.approx((1 + 2) / 2)
+    # rows where any component is valid
+    assert _to_pd(_PerQuantileNValid()(df, models))["m"].iloc[0] == 2.0
+    # any missing component makes the group null
+    assert pd.isna(_to_pd(_PerQuantile()(df, models, skipna=False))["m"].iloc[0])
+    complete = nw.from_native(df).with_columns(
+        p0=nw.col("p0").fill_nan(2.0), p1=nw.lit(1.5)
+    )
+    res = _to_pd(_PerQuantile()(complete.to_native(), models, skipna=False))
+    assert res["m"].iloc[0] == pytest.approx(((1 + 2 + 1) / 3 + 0.5) / 2)
