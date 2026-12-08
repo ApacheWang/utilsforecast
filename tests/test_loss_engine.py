@@ -18,7 +18,7 @@ from utilsforecast._loss_base import (
     _run,
     safe_div,
 )
-from utilsforecast.losses import Loss, _consecutive_forecast_pairs
+from utilsforecast.losses import Loss
 
 MODELS = ["m1", "m2"]
 
@@ -451,12 +451,6 @@ class _Fpc(Loss):
             zero_division=zero_division,
         )
 
-    def _prepare(self, df, models, ctx, params):  # noqa: ARG002
-        pairs, _ = _consecutive_forecast_pairs(
-            df, models, ctx.id_col, ctx.time_col, ctx.target_col, ctx.cutoff_col
-        )
-        return pairs
-
     def _rows(self, y, pred, params):  # noqa: ARG002
         before, update = pred
         den = update.abs() + before.abs()
@@ -510,13 +504,9 @@ def test_revision_keeps_uneven_cutoff_warning(engine):
 
 @pytest.mark.parametrize("engine", ["pandas", "polars"])
 def test_revision_requires_cutoff(engine):
-    class _NoPairs(_Fpc):  # the engine checks, not the pairing helper
-        def _prepare(self, df, models, ctx, params):  # noqa: ARG002
-            return df
-
     df = _frame(engine, cutoff=False)
     with pytest.raises(ValueError, match="Forecast volatility compares forecasts"):
-        _NoPairs()(df, MODELS)
+        _Fpc()(df, MODELS)
 
 
 def scored(df, models, id_col, target_col):

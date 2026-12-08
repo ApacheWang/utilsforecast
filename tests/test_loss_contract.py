@@ -167,3 +167,51 @@ def test_skipna_false_takes_effect(name):
     strict = _call(name, df, train, skipna=False).to_native()
     models = [c for c in default.columns if c not in ("unique_id", "cutoff")]
     assert strict[models].isna().sum().sum() > default[models].isna().sum().sum()
+
+
+RATIO_NAMES = [n for n in NAMES if getattr(ufl, n).ratio]
+
+
+@pytest.mark.parametrize("engine", ["pandas", "polars"])
+@pytest.mark.parametrize("name", RATIO_NAMES)
+def test_zero_division_on_all_zero_frame(engine, name):
+    df, train = _missing_cutoff("pandas")
+    df[[c for c in df.columns if c not in ("unique_id", "ds", "cutoff")]] = 0.0
+    train["y"] = 0.0
+    if engine == "polars":
+        df, train = pl.from_pandas(df), pl.from_pandas(train)
+    default = _call(name, df, train).to_pandas()
+    filled = _call(name, df, train, zero_division=7.0).to_pandas()
+    if getattr(ufl, name).revision:
+        # the first cutoff of each serie has no revision to pair with
+        first = filled.groupby("unique_id")["cutoff"].transform("min")
+        assert (
+            filled.loc[filled["cutoff"] == first]
+            .drop(columns=["unique_id", "cutoff"])
+            .isna()
+            .all()
+            .all()
+        )
+        default = default[default["cutoff"] != first]
+        filled = filled[filled["cutoff"] != first]
+    values = [c for c in filled.columns if c not in ("unique_id", "cutoff")]
+    assert default[values].isna().all().all()
+    assert (filled[values] == 7.0).all().all()
+
+
+@pytest.mark.parametrize("engine", ["pandas", "polars"])
+@pytest.mark.parametrize("name", ["scaled_crps", "excess_volatility", "mqloss"])
+def test_quantiles_length_mismatch_raises(engine, name):
+    df, _ = _missing_cutoff(engine)
+    models = {"m1": ["m1-lo-80", "m1", "m1-hi-80"]}
+    with pytest.raises(ValueError, match="Got 2 quantiles, but model 'm1' has 3"):
+        getattr(ufl, name)(df, models, np.array([0.1, 0.9]))
+
+
+@pytest.mark.parametrize("engine", ["pandas", "polars"])
+def test_forecast_percentage_change_without_target(engine):
+    df, _ = _missing_cutoff(engine)
+    expected = _call("forecast_percentage_change", df, None)
+    no_target = nw.from_native(df).drop("y").to_native()
+    res = _call("forecast_percentage_change", no_target, None)
+    assert res.to_pandas().equals(expected.to_pandas())

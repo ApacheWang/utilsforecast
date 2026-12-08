@@ -16,7 +16,7 @@ import pandas as pd
 
 import utilsforecast.processing as ufp
 
-from ._loss_base import Loss, _get_group_cols
+from ._loss_base import Loss, _external_stacklevel, _get_group_cols
 from .compat import AnyDFType, DFType, DistributedDFType, pl, pl_DataFrame
 
 _WEIGHT_COL = "__utilsforecast_weight"
@@ -388,7 +388,7 @@ def _evaluate_legacy(
         "Passing plain functions as metrics is deprecated; wrap them with "
         "Loss.from_function (plain functions will stop being accepted in 2.0).",
         FutureWarning,
-        stacklevel=3,
+        stacklevel=_external_stacklevel(),
     )
     results = []
     metric_name = _function_name(metric)

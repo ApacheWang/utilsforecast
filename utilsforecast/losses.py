@@ -31,7 +31,6 @@ __all__ = [
     "forecast_percentage_change",
 ]
 
-import warnings
 from typing import Callable, Dict, List, Optional
 
 import narwhals.stable.v2 as nw
@@ -44,10 +43,16 @@ from ._loss_base import (
     InSampleMean,
     Loss,
     SeasonalNaive,
-    _external_stacklevel,
-    _get_group_cols,  # noqa: F401  (kept importable from here)
+    _get_group_cols,  # noqa: F401
     safe_div,
 )
+
+# `_get_group_cols` (above) and `_zero_to_nan` are unused here but kept importable
+# from this module for backward compatibility.
+
+
+def _zero_to_nan(series):
+    return nw.when(series == 0).then(float("nan")).otherwise(series)
 
 
 def _base_docstring(*args, **kwargs) -> Callable:
@@ -295,10 +300,10 @@ pis = PIS()
 class SPIS(Loss):
     name = "spis"
     agg = "sum"
-    _rows = PIS._rows
     needs_train = True
     ratio = True
     scale = InSampleMean()
+    _rows = PIS._rows
 
     def __call__(
         self,
@@ -344,10 +349,6 @@ class SPIS(Loss):
 
 
 spis = SPIS()
-
-
-def _zero_to_nan(series):
-    return nw.when(series == 0).then(float("nan")).otherwise(series)
 
 
 class MAPE(Loss):
@@ -437,10 +438,10 @@ smape = SMAPE()
 
 class MASE(Loss):
     name = "mase"
-    _rows = MAE._rows
     needs_train = True
     ratio = True
     scale = SeasonalNaive(mae)
+    _rows = MAE._rows
 
     def __call__(
         self,
@@ -500,9 +501,9 @@ mase = MASE()
 
 class RMAE(Loss):
     name = "rmae"
-    _rows = MAE._rows
     ratio = True
     scale = Baseline(mae)
+    _rows = MAE._rows
 
     def __call__(
         self,
@@ -641,10 +642,10 @@ wape = WAPE()
 
 class MSSE(Loss):
     name = "msse"
-    _rows = MSE._rows
     needs_train = True
     ratio = True
     scale = SeasonalNaive(mse)
+    _rows = MSE._rows
 
     def __call__(
         self,
@@ -804,8 +805,13 @@ class QuantileLoss(Loss):
             q=q,
         )
 
+    @staticmethod
+    def _pinball(target: nw.Expr, pred: nw.Expr, q: float) -> nw.Expr:
+        error = target - pred
+        return nw.max_horizontal((q * error).alias("a"), ((q - 1) * error).alias("b"))
+
     def _rows(self, y, pred, params):
-        return {"value": _pinball_expr(y, pred, params["q"])}
+        return {"value": QuantileLoss._pinball(y, pred, params["q"])}
 
 
 quantile_loss = QuantileLoss()
@@ -814,10 +820,10 @@ quantile_loss = QuantileLoss()
 class ScaledQuantileLoss(Loss):
     name = "scaled_quantile_loss"
     input_kind = "quantile"
-    _rows = QuantileLoss._rows
     needs_train = True
     ratio = True
     scale = SeasonalNaive(mae)
+    _rows = QuantileLoss._rows
 
     def __call__(
         self,
@@ -932,20 +938,11 @@ class MQLoss(Loss):
             quantiles=quantiles,
         )
 
-    def _validate(self, df, cols, ctx, params):  # noqa: ARG002
-        n = len(params["quantiles"])
-        for model, pred_cols in cols.items():
-            if len(pred_cols) != n:
-                raise ValueError(
-                    f"Got {n} quantiles, but model {model!r} has "
-                    f"{len(pred_cols)} columns: {pred_cols}."
-                )
-
     def _rows(self, y, pred, params):
         # one component per quantile, each averaged over its own valid rows
         quantiles = np.asarray(params["quantiles"])
         return {
-            f"q{i}": _pinball_expr(y, p, q)
+            f"q{i}": QuantileLoss._pinball(y, p, q)
             for i, (p, q) in enumerate(zip(pred, quantiles))
         }
 
@@ -961,12 +958,11 @@ mqloss = MQLoss()
 class ScaledMQLoss(Loss):
     name = "scaled_mqloss"
     input_kind = "quantiles"
-    mask_by_component = True
-    _validate = MQLoss._validate
-    _rows = MQLoss._rows
     needs_train = True
     ratio = True
     scale = SeasonalNaive(mae)
+    mask_by_component = True
+    _rows = MQLoss._rows
 
     def __call__(
         self,
@@ -1258,7 +1254,7 @@ class ScaledCRPS(Loss):
 
     def _rows(self, y, pred, params):
         quantiles = np.asarray(params["quantiles"])
-        losses = [_pinball_expr(y, p, q) for p, q in zip(pred, quantiles)]
+        losses = [QuantileLoss._pinball(y, p, q) for p, q in zip(pred, quantiles)]
         return {"ql": nw.mean_horizontal(*losses), "y": y.abs()}
 
     def _finalize(self, g, params):  # noqa: ARG002
@@ -1406,103 +1402,11 @@ class Linex(Loss):
 linex = Linex()
 
 
-def _consecutive_forecast_pairs(
-    df: IntoDataFrameT,
-    models: List[str],
-    id_col: str,
-    time_col: str,
-    target_col: str,
-    cutoff_col: str,
-) -> tuple[nw.DataFrame, nw.DataFrame]:
-    """Pair each forecast with its revision from the next cutoff, for the same date.
-
-    For every model column `m`, the pairs hold `m` (the forecast issued at one cutoff)
-    and `m_update` (the forecast issued at the next cutoff of the same serie), joined on
-    `id_col` and `time_col`, with `cutoff_col` set to the cutoff of the revision. Dates
-    covered by only one cutoff are dropped. Also returns every (id, cutoff) in `df`.
-    """
-    df = nw.from_native(df)
-    if cutoff_col not in df.columns:
-        raise ValueError(
-            f"Forecast volatility compares forecasts across cutoffs, but `df` has no "
-            f"'{cutoff_col}' column. Pass cross-validation output."
-        )
-    cutoffs = (
-        df.select(id_col, cutoff_col)
-        .unique()
-        .with_columns(
-            _fcd=nw.col(cutoff_col).rank(method="dense").over(id_col).cast(nw.Int64)
-        )
-    )
-    df = df.join(cutoffs, on=[id_col, cutoff_col])
-    _warn_uneven_cutoffs(df, cutoffs, id_col, time_col, cutoff_col)
-    before = df.select(id_col, time_col, "_fcd", target_col, *models)
-    update = df.select(
-        id_col,
-        time_col,
-        cutoff_col,
-        (nw.col("_fcd") - 1).alias("_fcd"),
-        *[nw.col(m).alias(f"{m}_update") for m in models],
-    )
-    pairs = before.join(update, on=[id_col, time_col, "_fcd"])
-    if pairs.shape[0] == 0:
-        raise ValueError(
-            "No target date is forecasted from two consecutive cutoffs, so forecast "
-            "volatility is undefined. Run cross-validation with more than one window "
-            "and a `step_size` smaller than the horizon."
-        )
-    return pairs, cutoffs.select(cutoff_col, id_col)
-
-
-def _warn_uneven_cutoffs(
-    df: nw.DataFrame, cutoffs: nw.DataFrame, id_col: str, time_col: str, cutoff_col: str
-) -> None:
-    """Warn about series with a revision spanning more steps than the usual one in `df`.
-
-    A step is the number of forecast periods between consecutive cutoffs of a serie.
-    The usual step is the most common one (the smallest on ties), so a window that
-    lost a row is not mistaken for the spacing. A single gap in a run where every
-    serie shares it cannot be detected.
-    """
-    following = cutoffs.select(
-        id_col,
-        (nw.col("_fcd") - 1).alias("_fcd"),
-        nw.col(cutoff_col).alias("_next_cutoff"),
-    )
-    steps = (
-        cutoffs.join(following, on=[id_col, "_fcd"])
-        .join(df.select(id_col, time_col, cutoff_col), on=[id_col, cutoff_col])
-        .filter(nw.col(time_col) <= nw.col("_next_cutoff"))
-        .group_by(id_col, "_fcd")
-        .agg(nw.col(time_col).count().alias("_step"))
-    )
-    if steps.shape[0] == 0:
-        return
-    usual = (
-        steps["_step"].value_counts().sort("count", "_step", descending=[True, False])
-    )["_step"][0]
-    gaps = steps.filter(nw.col("_step") > usual).select(id_col).unique().sort(id_col)
-    if gaps.shape[0] > 0:
-        uneven = gaps[id_col].to_list()
-        warnings.warn(
-            f"Cutoffs are not evenly spaced for {len(uneven)} series (e.g. "
-            f"{uneven[:3]}), so some revisions span more than one step. Each forecast "
-            "is compared with the next available cutoff on the dates both forecast.",
-            UserWarning,
-            stacklevel=_external_stacklevel(),
-        )
-
-
-def _pinball_expr(target: nw.Expr, pred: nw.Expr, q: float) -> nw.Expr:
-    error = target - pred
-    return nw.max_horizontal((q * error).alias("a"), ((q - 1) * error).alias("b"))
-
-
 class ExcessVolatility(Loss):
     name = "excess_volatility"
     input_kind = "quantiles"
-    revision = True
     agg = "sum"
+    revision = True
 
     def __call__(
         self,
@@ -1564,18 +1468,12 @@ class ExcessVolatility(Loss):
             quantiles=quantiles,
         )
 
-    def _prepare(self, df, models, ctx, params):  # noqa: ARG002
-        cols = list(dict.fromkeys(c for fcsts in models.values() for c in fcsts))
-        pairs, _ = _consecutive_forecast_pairs(
-            df, cols, ctx.id_col, ctx.time_col, ctx.target_col, ctx.cutoff_col
-        )
-        return pairs
-
     def _rows(self, y, pred, params):
         quantiles = np.asarray(params["quantiles"])
         before, update = pred
+        pinball = QuantileLoss._pinball
         ev = sum(
-            _pinball_expr(u, b, q) - _pinball_expr(y, b, q) + _pinball_expr(y, u, q)
+            pinball(u, b, q) - pinball(y, b, q) + pinball(y, u, q)
             for b, u, q in zip(before, update, quantiles)
         ) / len(quantiles)
         return {"ev": ev, "abs_y": y.abs()}
@@ -1653,12 +1551,6 @@ class ForecastPercentageChange(Loss):
             skipna=skipna,
             zero_division=zero_division,
         )
-
-    def _prepare(self, df, models, ctx, params):  # noqa: ARG002
-        pairs, _ = _consecutive_forecast_pairs(
-            df, models, ctx.id_col, ctx.time_col, ctx.target_col, ctx.cutoff_col
-        )
-        return pairs
 
     def _rows(self, y, pred, params):  # noqa: ARG002
         before, update = pred

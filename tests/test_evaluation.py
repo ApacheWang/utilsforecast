@@ -1735,6 +1735,7 @@ def test_agg_by_without_agg_fn_raises(setup_series):
         (_Mase(), "seasonality"),
         (partial(Loss.from_function(scored), skipna=False), "skipna"),
         (partial(_AbsError(), ["model1"]), "keywords"),
+        (partial(mase, 7), "keywords"),
     ],
 )
 def test_evaluate_checks_loss_params(engine, metric, match):

@@ -17,6 +17,7 @@ from __future__ import annotations
 import os
 import reprlib
 import sys
+import warnings
 from abc import ABC, abstractmethod
 from dataclasses import dataclass
 from functools import partial
@@ -78,8 +79,9 @@ class Loss(ABC):
             model), `"quantile"` (`models` maps output name to a column; gets
             `q`), `"quantiles"` (name to a list of columns; gets `quantiles`) or
             `"interval"` (`<model>-lo/hi-<level>` columns; gets `level`).
-        revision: pairs each forecast with its revision from the next cutoff;
-            `_prepare` must then add a `<col>_update` column per prediction column.
+        revision: the engine pairs each forecast with its revision from the
+            next cutoff (needs `cutoff_col` and `time_col`); `_rows` gets
+            `(before, update)` predictions.
         needs_train: the loss reads `train_df` (`evaluate` requires it).
         uses_target: False when the target column is not an input.
         agg: `"mean"` or `"sum"`, applied to every component per group.
@@ -94,8 +96,8 @@ class Loss(ABC):
 
     Hooks (only `_rows` is required):
         `_validate(df, cols, ctx, params)`: raise on bad data before anything runs.
-        `_prepare(df, models, ctx, params)`: reshape the frame; only revision
-            losses override it.
+        `_prepare(df, models, ctx, params)`: reshape the frame before the rows
+            are computed (after revision pairing).
         `_rows(y, pred, params)`: per-row components as a dict of expressions
             with no aliases, e.g. `{"num": ..., "den": ...}`. `pred` is built
             from `input_kind` (a `(before, update)` pair when `revision`); the
@@ -113,6 +115,10 @@ class Loss(ABC):
     `zero_division` keyword-only and defaulting to `_DEFAULT`, and a one-line
     body: `return self._call(df, models, id_col=id_col, ..., skipna=skipna)`,
     passing loss parameters (`seasonality`, `q`, ...) as keywords.
+
+    Reuse another loss's logic by subclassing it only when the public `__call__`
+    signature is identical; otherwise subclass `Loss` and borrow hooks
+    (`_rows = MAE._rows`).
     """
 
     name: str
@@ -143,7 +149,7 @@ class Loss(ABC):
         ctx: Ctx,  # noqa: ARG002
         params: Mapping[str, Any],  # noqa: ARG002
     ) -> nw.DataFrame:
-        """Reshape the frame before the rows are computed (revision losses)."""
+        """Reshape the frame before the rows are computed."""
         return df
 
     @abstractmethod
@@ -392,7 +398,9 @@ def _run(
 
     frame = _cast_inputs(frame, target, outputs)
     loss._validate(frame, cols, ctx, params)
-    revision_keys = _revision_keys(frame, ctx) if loss.revision else None
+    revision_keys = None
+    if loss.revision:
+        frame, revision_keys = _pair_revisions(frame, outputs, target, ctx)
     frame = loss._prepare(frame, models, ctx, params)
     group_cols = _get_group_cols(frame, ctx.id_col, ctx.cutoff_col)
 
@@ -422,7 +430,16 @@ def _prediction_cols(
     if kind == "quantile":
         return {k: [v] for k, v in models.items()}
     if kind == "quantiles":
-        return {k: list(v) for k, v in models.items()}
+        cols = {k: list(v) for k, v in models.items()}
+        if "quantiles" in params:
+            n = len(params["quantiles"])
+            for model, pred_cols in cols.items():
+                if len(pred_cols) != n:
+                    raise ValueError(
+                        f"Got {n} quantiles, but model {model!r} has "
+                        f"{len(pred_cols)} columns: {pred_cols}."
+                    )
+        return cols
     if kind == "interval":
         lv = params["level"]
         return {m: [f"{m}-lo-{lv}", f"{m}-hi-{lv}"] for m in models}
@@ -445,13 +462,87 @@ def _cast_inputs(
     return frame.with_columns(exprs)
 
 
-def _revision_keys(frame: nw.DataFrame, ctx: Ctx) -> nw.DataFrame:
-    if ctx.cutoff_col not in frame.columns:
+def _pair_revisions(
+    frame: nw.DataFrame, outputs: list[_Output], target: list[str], ctx: Ctx
+) -> tuple[nw.DataFrame, nw.DataFrame]:
+    """Pair each forecast with its revision from the next cutoff, for the same date.
+
+    For every prediction column `m`, the pairs hold `m` (the forecast issued at one
+    cutoff) and `m_update` (the forecast issued at the next cutoff of the same
+    serie), joined on id and time, with the cutoff set to the cutoff of the
+    revision. Dates covered by only one cutoff are dropped. Also returns every
+    (cutoff, id) in `frame`, to bring back the cutoffs with no revision.
+    """
+    id_col, time_col, cutoff_col = ctx.id_col, ctx.time_col, ctx.cutoff_col
+    if cutoff_col not in frame.columns:
         raise ValueError(
             f"Forecast volatility compares forecasts across cutoffs, but `df` has "
-            f"no '{ctx.cutoff_col}' column. Pass cross-validation output."
+            f"no '{cutoff_col}' column. Pass cross-validation output."
         )
-    return frame.select(ctx.cutoff_col, ctx.id_col).unique()
+    pred_cols = list(dict.fromkeys(c for out in outputs for c in out.pred_cols))
+    cutoffs = (
+        frame.select(id_col, cutoff_col)
+        .unique()
+        .with_columns(
+            _fcd=nw.col(cutoff_col).rank(method="dense").over(id_col).cast(nw.Int64)
+        )
+    )
+    frame = frame.join(cutoffs, on=[id_col, cutoff_col])
+    _warn_uneven_cutoffs(frame, cutoffs, ctx)
+    before = frame.select(id_col, time_col, "_fcd", *target, *pred_cols)
+    update = frame.select(
+        id_col,
+        time_col,
+        cutoff_col,
+        (nw.col("_fcd") - 1).alias("_fcd"),
+        *[nw.col(c).alias(f"{c}_update") for c in pred_cols],
+    )
+    pairs = before.join(update, on=[id_col, time_col, "_fcd"])
+    if pairs.shape[0] == 0:
+        raise ValueError(
+            "No target date is forecasted from two consecutive cutoffs, so forecast "
+            "volatility is undefined. Run cross-validation with more than one window "
+            "and a `step_size` smaller than the horizon."
+        )
+    return pairs, cutoffs.select(cutoff_col, id_col)
+
+
+def _warn_uneven_cutoffs(frame: nw.DataFrame, cutoffs: nw.DataFrame, ctx: Ctx) -> None:
+    """Warn about series with a revision spanning more steps than the usual one.
+
+    A step is the number of forecast periods between consecutive cutoffs of a serie.
+    The usual step is the most common one (the smallest on ties), so a window that
+    lost a row is not mistaken for the spacing. A single gap in a run where every
+    serie shares it cannot be detected.
+    """
+    id_col, time_col, cutoff_col = ctx.id_col, ctx.time_col, ctx.cutoff_col
+    following = cutoffs.select(
+        id_col,
+        (nw.col("_fcd") - 1).alias("_fcd"),
+        nw.col(cutoff_col).alias("_next_cutoff"),
+    )
+    steps = (
+        cutoffs.join(following, on=[id_col, "_fcd"])
+        .join(frame.select(id_col, time_col, cutoff_col), on=[id_col, cutoff_col])
+        .filter(nw.col(time_col) <= nw.col("_next_cutoff"))
+        .group_by(id_col, "_fcd")
+        .agg(nw.col(time_col).count().alias("_step"))
+    )
+    if steps.shape[0] == 0:
+        return
+    usual = (
+        steps["_step"].value_counts().sort("count", "_step", descending=[True, False])
+    )["_step"][0]
+    gaps = steps.filter(nw.col("_step") > usual).select(id_col).unique().sort(id_col)
+    if gaps.shape[0] > 0:
+        uneven = gaps[id_col].to_list()
+        warnings.warn(
+            f"Cutoffs are not evenly spaced for {len(uneven)} series (e.g. "
+            f"{uneven[:3]}), so some revisions span more than one step. Each forecast "
+            "is compared with the next available cutoff on the dates both forecast.",
+            UserWarning,
+            stacklevel=_external_stacklevel(),
+        )
 
 
 def _compute_rows(
