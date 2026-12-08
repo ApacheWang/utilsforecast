@@ -21,6 +21,7 @@ from .compat import AnyDFType, DFType, DistributedDFType, pl, pl_DataFrame
 from .losses import _get_group_cols
 
 _WEIGHT_COL = "__utilsforecast_weight"
+_N_ROWS = "__utilsforecast_n_rows"
 
 
 def _function_name(f: Callable):
@@ -116,10 +117,17 @@ def _metric_names(
             quantiles = _quantiles_from_levels([lvl])
             for q, side in zip(quantiles, ["lo", "hi"]):
                 q_models = {m: f"{m}-{side}-{lvl}" for m in models}
-                out.append((f"{name}_q{q}", {**params, "q": q, "models": q_models}))
+                out.append(
+                    (f"{name}_q{_q_name(q)}", {**params, "q": q, "models": q_models})
+                )
         else:
             raise ValueError(f"Unknown input_kind: {kind}")
     return out
+
+
+def _q_name(q: float) -> str:
+    """`q` without float noise: 0.535, not 0.5349999999999999."""
+    return repr(round(float(q), 6))
 
 
 def _check_weights_are_finite(weights: nw.DataFrame) -> None:
@@ -169,10 +177,15 @@ def _get_weights(
         if weights != "auto":
             raise ValueError("`weights` must be 'auto', a dataframe or None.")
         group_cols = _get_group_cols(df=df, id_col=id_col, cutoff_col=cutoff_col)
+        # NaN as null, so polars skips a missing target like pandas does
         weights_df = (
             nw.from_native(df)
+            .select(
+                *group_cols,
+                nw.col(target_col).cast(nw.Float64).fill_nan(None).alias(_WEIGHT_COL),
+            )
             .group_by(*group_cols)
-            .agg(nw.col(target_col).sum().alias(_WEIGHT_COL))
+            .agg(nw.col(_WEIGHT_COL).sum())
         )
         _check_weights_are_finite(weights_df)
         return weights_df
@@ -214,6 +227,7 @@ def _weighted_mean_agg(
     cutoff_col: str,
     model_cols: List[str],
     group_cols: List[str],
+    skipna: bool,
 ) -> DFType:
     join_cols = [id_col]
     weights_df = _get_weights(
@@ -279,6 +293,7 @@ def _weighted_mean_agg(
             nw.col(valid_count_col).sum().alias(valid_count_col)
             for valid_count_col in valid_count_cols
         ],
+        nw.len().alias(_N_ROWS),
     )
     for effective_weight_col, valid_count_col in zip(
         effective_weight_cols, valid_count_cols
@@ -301,14 +316,59 @@ def _weighted_mean_agg(
         )
         .with_columns(
             *[
-                (nw.col(model) / nw.col(effective_weight_col)).alias(model)
-                for model, effective_weight_col in zip(
-                    model_cols, effective_weight_cols
+                nw.when(nw.lit(skipna) | (nw.col(valid_count_col) == nw.col(_N_ROWS)))
+                .then(nw.col(model) / nw.col(effective_weight_col))
+                .alias(model)
+                for model, effective_weight_col, valid_count_col in zip(
+                    model_cols, effective_weight_cols, valid_count_cols
                 )
             ]
         )
         .select(*group_cols, *model_cols)
-        .sort(*group_cols)
+        .to_native()
+    )
+
+
+def _agg(
+    df: DFType,
+    agg_fn: str,
+    model_cols: List[str],
+    group_cols: List[str],
+    skipna: bool,
+) -> DFType:
+    """`agg_fn` of every model per group; missing scores are skipped if `skipna`."""
+    frame = nw.from_native(df)
+    schema = frame.schema
+    frame = frame.with_columns(
+        nw.col(m).fill_nan(None) for m in model_cols if schema[m].is_float()
+    )
+    out = ufp.group_by_agg(
+        frame.to_native(),
+        by=group_cols,
+        aggs={m: agg_fn for m in model_cols},
+        maintain_order=True,
+    )
+    if skipna:
+        return out
+    missing = [f"__utilsforecast_missing_{i}" for i, _ in enumerate(model_cols)]
+    n_missing = (
+        frame.with_columns(
+            nw.col(m).is_null().cast(nw.Int64).alias(c)
+            for m, c in zip(model_cols, missing)
+        )
+        .group_by(*group_cols)
+        .agg(nw.col(*missing).sum())
+    )
+    return (
+        nw.from_native(out)
+        .join(n_missing, on=group_cols)
+        .select(
+            *group_cols,
+            *[
+                nw.when(nw.col(c) == 0).then(nw.col(m)).alias(m)
+                for m, c in zip(model_cols, missing)
+            ],
+        )
         .to_native()
     )
 
@@ -325,16 +385,12 @@ def _evaluate_legacy(
     cutoff_col: str,
 ) -> List[DFType]:
     """Run a plain-function metric, reading its needs from its signature."""
-    func = metric
-    while isinstance(func, partial):
-        func = func.func
-    if getattr(func, "__module__", None) != "utilsforecast.losses":
-        warnings.warn(
-            "Passing plain functions as metrics is deprecated; wrap them with "
-            "Loss.from_function (plain functions will stop being accepted in 2.0).",
-            FutureWarning,
-            stacklevel=3,
-        )
+    warnings.warn(
+        "Passing plain functions as metrics is deprecated; wrap them with "
+        "Loss.from_function (plain functions will stop being accepted in 2.0).",
+        FutureWarning,
+        stacklevel=3,
+    )
     results = []
     metric_name = _function_name(metric)
     kwargs = dict(df=df, models=model_cols, id_col=id_col, target_col=target_col)
@@ -359,7 +415,9 @@ def _evaluate_legacy(
                     # but doesn't use it
                     kwargs["q"] = q
                 result = metric(**kwargs)
-                result = ufp.assign_columns(result, "metric", f"{metric_name}_q{q}")
+                result = ufp.assign_columns(
+                    result, "metric", f"{metric_name}_q{_q_name(q)}"
+                )
                 results.append(result)
     elif "quantiles" in metric_params:
         assert level is not None  # we've already made sure of this above
@@ -513,6 +571,7 @@ def evaluate(
     weights: Optional[Union[str, AnyDFType]] = None,
     *,
     agg_by: Optional[List[str]] = None,
+    skipna: bool = True,
 ) -> AnyDFType:
     """Evaluate forecast using different metrics.
 
@@ -559,12 +618,17 @@ def evaluate(
             plain mean, but a series whose weight is 0 raises the "sum of
             weights ... must be different from zero" error. If `None`, keeps
             `cutoff_col` when present. Defaults to None.
+        skipna (bool, optional): Skip missing scores when aggregating with
+            `agg_fn`; if False, a group with any missing score is missing.
+            Losses handle their own missing values (see their `skipna`).
+            Defaults to True.
 
     Returns:
         pandas, polars, dask or spark DataFrame: Metrics with one row per
             (id, cutoff, metric) combination and one column per model. If
             `agg_fn` is not `None`, there is one row per metric and each key in
-            `agg_by` (by default per metric and cutoff, if present).
+            `agg_by` (by default per metric and cutoff, if present). Columns are
+            `[id_col?, cutoff_col?, metric, *models]`, rows sorted by those keys.
     """
     if weights is not None and agg_fn != "weighted_mean":
         raise ValueError("`weights` can only be used with `agg_fn='weighted_mean'`.")
@@ -694,13 +758,10 @@ def evaluate(
     else:
         df = pl.concat(results_per_metric, how="diagonal")
 
-    if cutoff_col in df.columns:
-        id_cols = [id_col, cutoff_col, "metric"]
-    else:
-        id_cols = [id_col, "metric"]
-
+    id_cols = [c for c in (id_col, cutoff_col) if c in df.columns] + ["metric"]
     model_cols = [c for c in df.columns if c not in id_cols]
     df = df[id_cols + model_cols]
+    group_cols = id_cols
     if agg_fn is not None:
         if agg_by is None:
             group_cols = id_cols[1:]  # exclude id_col
@@ -717,12 +778,8 @@ def evaluate(
                 cutoff_col=cutoff_col,
                 model_cols=model_cols,
                 group_cols=group_cols,
+                skipna=skipna,
             )
         else:
-            df = ufp.group_by_agg(
-                df,
-                by=group_cols,
-                aggs={m: agg_fn for m in model_cols},
-                maintain_order=True,
-            )
-    return df
+            df = _agg(df, agg_fn, model_cols, group_cols, skipna)
+    return nw.maybe_reset_index(nw.from_native(df).sort(*group_cols)).to_native()

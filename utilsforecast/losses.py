@@ -32,7 +32,7 @@ __all__ = [
 ]
 
 import warnings
-from typing import Callable, Dict, List, Optional, Union
+from typing import Callable, Dict, List, Optional
 
 import narwhals.stable.v2 as nw
 import numpy as np
@@ -44,7 +44,7 @@ from ._loss_base import (
     InSampleMean,
     Loss,
     SeasonalNaive,
-    _get_group_cols,
+    _get_group_cols,  # noqa: F401  (kept importable from here)
     safe_div,
 )
 
@@ -69,62 +69,6 @@ def _base_docstring(*args, **kwargs) -> Callable:
         return f
 
     return docstring_decorator(*args, **kwargs)
-
-
-def _nw_agg_expr(
-    df: IntoDataFrameT,
-    models: Union[list[str], list[tuple[str, str]]],
-    id_col: str,
-    cutoff_col: str,
-    gen_expr: Callable[[Union[str, tuple[str, str]]], nw.Expr],
-    agg: str = "mean",
-) -> IntoDataFrameT:
-    exprs = [gen_expr(model) for model in models]
-    group_cols = _get_group_cols(df=df, id_col=id_col, cutoff_col=cutoff_col)
-    return (
-        nw.from_native(df)
-        .select([*group_cols, *exprs])
-        .group_by(*group_cols)
-        .agg(getattr(nw.all(), agg)())
-        .sort(*group_cols)
-        .to_native()
-    )
-
-
-def _create_train_with_cutoffs(
-    train_df: IntoDataFrameT,
-    df: IntoDataFrameT,
-    id_col: str,
-    time_col: str,
-    cutoff_col: str,
-) -> IntoDataFrameT:
-    group_cols = _get_group_cols(df=df, id_col=id_col, cutoff_col=cutoff_col)
-    train_df = nw.from_native(train_df)
-
-    if cutoff_col in group_cols:
-        cutoffs_df = nw.from_native(df).select(*group_cols).unique()
-        train_df = train_df.join(cutoffs_df, on=id_col, how="inner").filter(
-            nw.col(time_col) <= nw.col(cutoff_col)
-        )
-
-    return train_df
-
-
-def _scale_loss(
-    df: IntoDataFrameT,
-    models: List[str],
-    scales: IntoDataFrameT,
-    id_col: str,
-    cutoff_col: str,
-) -> IntoDataFrameT:
-    exprs = [(nw.col(m) / nw.col("scale")).alias(m) for m in models]
-    group_cols = _get_group_cols(df=df, id_col=id_col, cutoff_col=cutoff_col)
-    return (
-        nw.from_native(df)
-        .join(nw.from_native(scales), on=group_cols)
-        .select([*group_cols, *exprs])
-        .to_native()
-    )
 
 
 class MAE(Loss):
@@ -1536,22 +1480,6 @@ def _warn_uneven_cutoffs(
             UserWarning,
             stacklevel=7,
         )
-
-
-def _with_all_cutoffs(
-    res: nw.DataFrame, cutoffs: nw.DataFrame, id_col: str, cutoff_col: str
-) -> IntoDataFrameT:
-    """Give every (id, cutoff) a row, leaving the first cutoff of each serie empty."""
-    return (
-        cutoffs.join(res, on=[cutoff_col, id_col], how="left")
-        .sort(cutoff_col, id_col)
-        .to_native()
-    )
-
-
-def _valid(expr: nw.Expr) -> nw.Expr:
-    """True where `expr` is neither null nor NaN, since polars keeps NaN as a value."""
-    return ~(expr.is_null() | expr.is_nan())
 
 
 def _pinball_expr(target: nw.Expr, pred: nw.Expr, q: float) -> nw.Expr:
