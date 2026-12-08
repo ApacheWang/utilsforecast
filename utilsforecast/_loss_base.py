@@ -85,7 +85,7 @@ class Loss(ABC):
         ratio: the loss divides, so it accepts `zero_division`.
 
     Hooks (only `_rows` is required):
-        `_validate(df, cols, params)`: raise on bad data before anything runs.
+        `_validate(df, cols, ctx, params)`: raise on bad data before anything runs.
         `_prepare(df, models, ctx, params)`: reshape the frame; only revision
             losses override it.
         `_rows(y, pred, params)`: per-row components as a dict of expressions
@@ -118,7 +118,11 @@ class Loss(ABC):
     # -- hooks ---------------------------------------------------------------
 
     def _validate(
-        self, df: nw.DataFrame, cols: dict[str, list[str]], params: Mapping[str, Any]
+        self,
+        df: nw.DataFrame,
+        cols: dict[str, list[str]],
+        ctx: Ctx,
+        params: Mapping[str, Any],
     ) -> None:
         """Raise on bad data. `cols` maps each output name to its prediction columns."""
 
@@ -337,7 +341,7 @@ def _run(
     target = [ctx.target_col] if loss.uses_target else []
 
     frame = _cast_inputs(frame, target, outputs)
-    loss._validate(frame, cols, params)
+    loss._validate(frame, cols, ctx, params)
     revision_keys = _revision_keys(frame, ctx) if loss.revision else None
     frame = loss._prepare(frame, models, ctx, params)
     group_cols = _get_group_cols(frame, ctx.id_col, ctx.cutoff_col)

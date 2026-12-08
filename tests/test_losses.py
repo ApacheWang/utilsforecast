@@ -295,7 +295,7 @@ def test_wape_equals_nd(engine):
 
 @pytest.mark.parametrize("engine", ["pandas", "polars"])
 def test_smape_handles_zero_and_missing_forecasts(engine):
-    """SMAPE treats 0/0 as zero but excludes missing forecasts."""
+    """SMAPE skips 0/0 rows and missing forecasts."""
     data = {
         "unique_id": ["partial"] * 4 + ["zero"] * 2 + ["missing"] * 2,
         "y": [10.0, 20.0, 30.0, 40.0, 0.0, 10.0, 10.0, 20.0],
@@ -321,7 +321,7 @@ def test_smape_handles_zero_and_missing_forecasts(engine):
     expected_partial = np.mean([1 / 21, 2 / 38, 3 / 63])
 
     np.testing.assert_allclose(values["partial"], expected_partial)
-    np.testing.assert_allclose(values["zero"], 1 / 42)
+    np.testing.assert_allclose(values["zero"], 1 / 21)
     assert values["missing"] is None or np.isnan(values["missing"])
 
 
@@ -1103,3 +1103,38 @@ def test_volatility_requires_cutoff_column():
     df = volatility_df("pandas", [[1.0, 2.0], [3.0, 4.0]], h=2).drop(columns="cutoff")
     with pytest.raises(ValueError, match="cutoff"):
         ufl.forecast_percentage_change(df, ["model"])
+
+
+POINT_MEAN_LOSSES = ["mae", "mse", "bias", "mape", "smape", "linex", "tweedie_deviance"]
+
+
+@pytest.mark.parametrize("name", POINT_MEAN_LOSSES)
+def test_loss_is_instance(name):
+    loss = getattr(ufl, name)
+    assert isinstance(loss, ufl.Loss)
+    assert loss.__name__ == name
+
+
+@pytest.mark.parametrize("engine", ["pandas", "polars"])
+def test_smape_zero_division(engine):
+    # 0/0 is a missing row by default; zero_division sets its value
+    df = pd.DataFrame({"unique_id": ["a"], "y": [0.0], "model": [0.0]})
+    if engine == "polars":
+        import polars as pl
+
+        df = pl.from_pandas(df)
+    default = nw.from_native(ufl.smape(df, ["model"]))["model"].item()
+    assert default is None or np.isnan(default)
+    filled = nw.from_native(ufl.smape(df, ["model"], zero_division=0.0))
+    assert filled["model"].item() == 0.0
+
+
+def test_mape_zero_target_pandas_equals_polars():
+    # #342: a zero target is a missing row on both engines, then skipped
+    import polars as pl
+
+    df = pd.DataFrame({"unique_id": ["a"] * 3, "y": [0.0, 2.0, 4.0], "model": 1.0})
+    expected = np.mean([1 / 2, 3 / 4])
+    pd_res = ufl.mape(df, ["model"])["model"].item()
+    pl_res = ufl.mape(pl.from_pandas(df), ["model"])["model"].item()
+    np.testing.assert_allclose([pd_res, pl_res], expected)

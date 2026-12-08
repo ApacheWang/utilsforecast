@@ -32,13 +32,13 @@ __all__ = [
 ]
 
 import warnings
-from typing import Callable, Dict, List, Union
+from typing import Callable, Dict, List, Optional, Union
 
 import narwhals.stable.v2 as nw
 import numpy as np
 from narwhals.stable.v2.typing import IntoDataFrameT
 
-from ._loss_base import Loss, _get_group_cols
+from ._loss_base import _DEFAULT, Loss, _get_group_cols, safe_div
 
 
 def _base_docstring(*args, **kwargs) -> Callable:
@@ -119,52 +119,78 @@ def _scale_loss(
     )
 
 
-@_base_docstring
-def mae(
-    df: IntoDataFrameT,
-    models: List[str],
-    id_col: str = "unique_id",
-    target_col: str = "y",
-    cutoff_col: str = "cutoff",
-) -> IntoDataFrameT:
-    """Mean Absolute Error (MAE)
+class MAE(Loss):
+    name = "mae"
 
-    MAE measures the relative prediction
-    accuracy of a forecasting method by calculating the
-    deviation of the prediction and the true
-    value at a given time and averages these devations
-    over the length of the series."""
-    return _nw_agg_expr(
-        df=df,
-        models=models,
-        id_col=id_col,
-        cutoff_col=cutoff_col,
-        gen_expr=lambda m: (nw.col(target_col) - nw.col(m)).abs().alias(m),
-    )
+    @_base_docstring
+    def __call__(
+        self,
+        df: IntoDataFrameT,
+        models: List[str],
+        id_col: str = "unique_id",
+        target_col: str = "y",
+        cutoff_col: str = "cutoff",
+        *,
+        skipna: bool = _DEFAULT,
+    ) -> IntoDataFrameT:
+        """Mean Absolute Error (MAE)
+
+        MAE measures the relative prediction
+        accuracy of a forecasting method by calculating the
+        deviation of the prediction and the true
+        value at a given time and averages these devations
+        over the length of the series."""
+        return self._call(
+            df,
+            models,
+            id_col=id_col,
+            target_col=target_col,
+            cutoff_col=cutoff_col,
+            skipna=skipna,
+        )
+
+    def _rows(self, y, pred, params):  # noqa: ARG002
+        return {"value": (y - pred).abs()}
 
 
-@_base_docstring
-def mse(
-    df: IntoDataFrameT,
-    models: List[str],
-    id_col: str = "unique_id",
-    target_col: str = "y",
-    cutoff_col: str = "cutoff",
-) -> IntoDataFrameT:
-    """Mean Squared Error (MSE)
+mae = MAE()
 
-    MSE measures the relative prediction
-    accuracy of a forecasting method by calculating the
-    squared deviation of the prediction and the true
-    value at a given time, and averages these devations
-    over the length of the series."""
-    return _nw_agg_expr(
-        df=df,
-        models=models,
-        id_col=id_col,
-        cutoff_col=cutoff_col,
-        gen_expr=lambda m: ((nw.col(target_col) - nw.col(m)) ** 2).alias(m),
-    )
+
+class MSE(Loss):
+    name = "mse"
+
+    @_base_docstring
+    def __call__(
+        self,
+        df: IntoDataFrameT,
+        models: List[str],
+        id_col: str = "unique_id",
+        target_col: str = "y",
+        cutoff_col: str = "cutoff",
+        *,
+        skipna: bool = _DEFAULT,
+    ) -> IntoDataFrameT:
+        """Mean Squared Error (MSE)
+
+        MSE measures the relative prediction
+        accuracy of a forecasting method by calculating the
+        squared deviation of the prediction and the true
+        value at a given time, and averages these devations
+        over the length of the series."""
+        return self._call(
+            df,
+            models,
+            id_col=id_col,
+            target_col=target_col,
+            cutoff_col=cutoff_col,
+            skipna=skipna,
+        )
+
+    def _rows(self, y, pred, params):  # noqa: ARG002
+        return {"value": (y - pred) ** 2}
+
+
+mse = MSE()
 
 
 @_base_docstring
@@ -198,24 +224,37 @@ def rmse(
     )
 
 
-@_base_docstring
-def bias(
-    df: IntoDataFrameT,
-    models: List[str],
-    id_col: str = "unique_id",
-    target_col: str = "y",
-    cutoff_col: str = "cutoff",
-) -> IntoDataFrameT:
-    """Forecast estimator bias.
+class Bias(Loss):
+    name = "bias"
 
-    Defined as prediction - actual"""
-    return _nw_agg_expr(
-        df=df,
-        models=models,
-        id_col=id_col,
-        cutoff_col=cutoff_col,
-        gen_expr=lambda m: (nw.col(m) - nw.col(target_col)).alias(m),
-    )
+    @_base_docstring
+    def __call__(
+        self,
+        df: IntoDataFrameT,
+        models: List[str],
+        id_col: str = "unique_id",
+        target_col: str = "y",
+        cutoff_col: str = "cutoff",
+        *,
+        skipna: bool = _DEFAULT,
+    ) -> IntoDataFrameT:
+        """Forecast estimator bias.
+
+        Defined as prediction - actual"""
+        return self._call(
+            df,
+            models,
+            id_col=id_col,
+            target_col=target_col,
+            cutoff_col=cutoff_col,
+            skipna=skipna,
+        )
+
+    def _rows(self, y, pred, params):  # noqa: ARG002
+        return {"value": pred - y}
+
+
+bias = Bias()
 
 
 @_base_docstring
@@ -326,73 +365,89 @@ def _zero_to_nan(series):
     return nw.when(series == 0).then(float("nan")).otherwise(series)
 
 
-@_base_docstring
-def mape(
-    df: IntoDataFrameT,
-    models: List[str],
-    id_col: str = "unique_id",
-    target_col: str = "y",
-    cutoff_col: str = "cutoff",
-) -> IntoDataFrameT:
-    """Mean Absolute Percentage Error (MAPE)
+class MAPE(Loss):
+    name = "mape"
+    ratio = True
 
-    MAPE measures the relative prediction
-    accuracy of a forecasting method by calculating the percentual deviation
-    of the prediction and the observed value at a given time and
-    averages these devations over the length of the series.
-    The closer to zero an observed value is, the higher penalty MAPE loss
-    assigns to the corresponding error."""
+    @_base_docstring
+    def __call__(
+        self,
+        df: IntoDataFrameT,
+        models: List[str],
+        id_col: str = "unique_id",
+        target_col: str = "y",
+        cutoff_col: str = "cutoff",
+        *,
+        skipna: bool = _DEFAULT,
+        zero_division: Optional[float] = _DEFAULT,
+    ) -> IntoDataFrameT:
+        """Mean Absolute Percentage Error (MAPE)
 
-    def gen_expr(model):
-        abs_err = (nw.col(target_col) - nw.col(model)).abs()
-        abs_target = _zero_to_nan(nw.col(target_col)).abs()
-        return (abs_err / abs_target).alias(model)
-
-    return _nw_agg_expr(
-        df=df,
-        models=models,
-        id_col=id_col,
-        gen_expr=gen_expr,
-        cutoff_col=cutoff_col,
-    )
-
-
-@_base_docstring
-def smape(
-    df: IntoDataFrameT,
-    models: List[str],
-    id_col: str = "unique_id",
-    target_col: str = "y",
-    cutoff_col: str = "cutoff",
-) -> IntoDataFrameT:
-    """Symmetric Mean Absolute Percentage Error (SMAPE)
-
-    SMAPE measures the relative prediction
-    accuracy of a forecasting method by calculating the relative deviation
-    of the prediction and the observed value scaled by the sum of the
-    absolute values for the prediction and observed value at a
-    given time, then averages these devations over the length
-    of the series. This allows the SMAPE to have bounds between
-    0% and 100% which is desirable compared to normal MAPE that
-    may be undetermined when the target is zero."""
-
-    def gen_expr(model):
-        abs_err = (nw.col(model) - nw.col(target_col)).abs()
-        denominator = nw.col(model).abs() + nw.col(target_col).abs()
-        return (
-            nw.when(denominator == 0)
-            .then(0.0)
-            .otherwise(abs_err / denominator)
-            .alias(model)
+        MAPE measures the relative prediction
+        accuracy of a forecasting method by calculating the percentual deviation
+        of the prediction and the observed value at a given time and
+        averages these devations over the length of the series.
+        The closer to zero an observed value is, the higher penalty MAPE loss
+        assigns to the corresponding error."""
+        return self._call(
+            df,
+            models,
+            id_col=id_col,
+            target_col=target_col,
+            cutoff_col=cutoff_col,
+            skipna=skipna,
+            zero_division=zero_division,
         )
 
-    return _nw_agg_expr(
-        df=df,
-        models=models,
-        id_col=id_col,
-        gen_expr=gen_expr,
-        cutoff_col=cutoff_col,
-    )
+    def _rows(self, y, pred, params):
+        return {"value": safe_div((y - pred).abs(), y.abs(), params["zero_division"])}
+
+
+mape = MAPE()
+
+
+class SMAPE(Loss):
+    name = "smape"
+    ratio = True
+
+    @_base_docstring
+    def __call__(
+        self,
+        df: IntoDataFrameT,
+        models: List[str],
+        id_col: str = "unique_id",
+        target_col: str = "y",
+        cutoff_col: str = "cutoff",
+        *,
+        skipna: bool = _DEFAULT,
+        zero_division: Optional[float] = _DEFAULT,
+    ) -> IntoDataFrameT:
+        """Symmetric Mean Absolute Percentage Error (SMAPE)
+
+        SMAPE measures the relative prediction
+        accuracy of a forecasting method by calculating the relative deviation
+        of the prediction and the observed value scaled by the sum of the
+        absolute values for the prediction and observed value at a
+        given time, then averages these devations over the length
+        of the series. This allows the SMAPE to have bounds between
+        0% and 100% which is desirable compared to normal MAPE that
+        may be undetermined when the target is zero."""
+        return self._call(
+            df,
+            models,
+            id_col=id_col,
+            target_col=target_col,
+            cutoff_col=cutoff_col,
+            skipna=skipna,
+            zero_division=zero_division,
+        )
+
+    def _rows(self, y, pred, params):
+        den = pred.abs() + y.abs()
+        return {"value": safe_div((pred - y).abs(), den, params["zero_division"])}
+
+
+smape = SMAPE()
 
 
 def mase(
@@ -1162,122 +1217,142 @@ def scaled_crps(
     )
 
 
-def tweedie_deviance(
-    df: IntoDataFrameT,
-    models: List[str],
-    power: float = 1.5,
-    id_col: str = "unique_id",
-    target_col: str = "y",
-    cutoff_col: str = "cutoff",
-) -> IntoDataFrameT:
-    """
-    Compute the Tweedie deviance loss for one or multiple models, grouped by an identifier.
+class TweedieDeviance(Loss):
+    name = "tweedie_deviance"
 
-    Each group's deviance is calculated using the mean_tweedie_deviance function, which
-    measures the deviation between actual and predicted values under the Tweedie distribution.
+    def __call__(
+        self,
+        df: IntoDataFrameT,
+        models: List[str],
+        power: float = 1.5,
+        id_col: str = "unique_id",
+        target_col: str = "y",
+        cutoff_col: str = "cutoff",
+        *,
+        skipna: bool = _DEFAULT,
+    ) -> IntoDataFrameT:
+        """
+        Compute the Tweedie deviance loss for one or multiple models, grouped by an identifier.
 
-    The `power` parameter defines the specific compound distribution:
-      - 1: Poisson
-      - (1, 2): Compound Poisson-Gamma
-      - 2: Gamma
-      - >2: Inverse Gaussian
+        Each group's deviance is calculated using the mean_tweedie_deviance function, which
+        measures the deviation between actual and predicted values under the Tweedie distribution.
 
-    Args:
-        df (pandas or polars DataFrame): Input dataframe with id, actuals and predictions.
-        models (list of str): Columns that identify the models predictions.
-        power (float, optional): Tweedie power parameter. Determines the compound distribution. Defaults to 1.5.
-        id_col (str, optional): Column that identifies each serie. Defaults to 'unique_id'.
-        target_col (str, optional): Column that contains the target. Defaults to 'y'.
-        cutoff_col (str, optional): Column that identifies the cutoff point for each forecast cross-validation fold. Defaults to 'cutoff'.
+        The `power` parameter defines the specific compound distribution:
+          - 1: Poisson
+          - (1, 2): Compound Poisson-Gamma
+          - 2: Gamma
+          - >2: Inverse Gaussian
 
-    Returns:
-        pandas or polars DataFrame: DataFrame with one row per id and one column per model, containing the mean Tweedie deviance.
+        Args:
+            df (pandas or polars DataFrame): Input dataframe with id, actuals and predictions.
+            models (list of str): Columns that identify the models predictions.
+            power (float, optional): Tweedie power parameter. Determines the compound distribution. Defaults to 1.5.
+            id_col (str, optional): Column that identifies each serie. Defaults to 'unique_id'.
+            target_col (str, optional): Column that contains the target. Defaults to 'y'.
+            cutoff_col (str, optional): Column that identifies the cutoff point for each forecast cross-validation fold. Defaults to 'cutoff'.
 
-    References:
-        [1] https://en.wikipedia.org/wiki/Tweedie_distribution
+        Returns:
+            pandas or polars DataFrame: DataFrame with one row per id and one column per model, containing the mean Tweedie deviance.
 
-    """
-    if power < 0:
-        raise ValueError("Power must be non-negative.")
-    df = nw.from_native(df)
-    if power >= 2 and (df[target_col] <= 0).any():
-        raise ValueError(
-            f"Power {power} requires all target values to be strictly positive."
+        References:
+            [1] https://en.wikipedia.org/wiki/Tweedie_distribution
+
+        """
+        return self._call(
+            df,
+            models,
+            id_col=id_col,
+            target_col=target_col,
+            cutoff_col=cutoff_col,
+            skipna=skipna,
+            power=power,
         )
-    if any((df[m] <= 0).any() for m in models):
-        raise ValueError(
-            "All predictions must be strictly positive for Tweedie deviance."
-        )
 
-    target = nw.col(target_col)
+    def _validate(self, df, cols, ctx, params):
+        power = params["power"]
+        if power < 0:
+            raise ValueError("Power must be non-negative.")
+        if power >= 2 and (df[ctx.target_col] <= 0).any():
+            raise ValueError(
+                f"Power {power} requires all target values to be strictly positive."
+            )
+        if any((df[c] <= 0).any() for pred_cols in cols.values() for c in pred_cols):
+            raise ValueError(
+                "All predictions must be strictly positive for Tweedie deviance."
+            )
 
-    def gen_expr(model):
-        pred = nw.col(model)
+    def _rows(self, y, pred, params):
+        power = params["power"]
         if power == 0:
-            deviance = (target - pred) ** 2
+            deviance = (y - pred) ** 2
         elif power == 1:
             # y * log(y / mu) is taken as 0 at y == 0, its limit there
             deviance = 2 * (
-                nw.when(target > 0).then(target * (target / pred).log()).otherwise(0.0)
-                - target
-                + pred
+                nw.when(y > 0).then(y * (y / pred).log()).otherwise(0.0) - y + pred
             )
         elif power == 2:
-            ratio = target / pred
+            ratio = y / pred
             deviance = 2 * (ratio - ratio.log() - 1)
         else:
             # every term of the unit deviance carries the factor of 2
             deviance = 2 * (
-                target.clip(0) ** (2 - power) / ((1 - power) * (2 - power))
+                y.clip(0) ** (2 - power) / ((1 - power) * (2 - power))
                 + pred ** (2 - power) / (2 - power)
-                - target * pred ** (1 - power) / (1 - power)
+                - y * pred ** (1 - power) / (1 - power)
             )
-        return deviance.alias(model)
-
-    return _nw_agg_expr(
-        df=df,
-        models=models,
-        id_col=id_col,
-        gen_expr=gen_expr,
-        cutoff_col=cutoff_col,
-    )
+        return {"value": deviance}
 
 
-@_base_docstring
-def linex(
-    df: IntoDataFrameT,
-    models: List[str],
-    id_col: str = "unique_id",
-    target_col: str = "y",
-    cutoff_col: str = "cutoff",
-    a: float = 1.0,
-) -> IntoDataFrameT:
-    """Linex Loss (Linear Exponential)
+tweedie_deviance = TweedieDeviance()
 
-    The Linex loss penalizes over- and under-forecasting
-    asymmetrically depending on the parameter a.
 
-    - If a > 0, under-forecasting ($y > \hat{y}$) is penalized more.
-    - If a < 0, over-forecasting ($\hat{y} > y$) is penalized more.
-    - a must not be 0.
+class Linex(Loss):
+    name = "linex"
 
-    Args:
-        a (float, optional): Asymmetry parameter. Must be non-zero. Defaults to 1.0.
-    """
-    if np.isclose(a, 0.0):
-        raise ValueError("Parameter a in Linex loss must be non-zero.")
+    @_base_docstring
+    def __call__(
+        self,
+        df: IntoDataFrameT,
+        models: List[str],
+        id_col: str = "unique_id",
+        target_col: str = "y",
+        cutoff_col: str = "cutoff",
+        a: float = 1.0,
+        *,
+        skipna: bool = _DEFAULT,
+    ) -> IntoDataFrameT:
+        """Linex Loss (Linear Exponential)
 
-    def gen_expr(model):
-        error = nw.col(target_col) - nw.col(model)
-        return ((error * a).exp() - error * a - 1).alias(model)
+        The Linex loss penalizes over- and under-forecasting
+        asymmetrically depending on the parameter a.
 
-    return _nw_agg_expr(
-        df=df,
-        models=models,
-        id_col=id_col,
-        gen_expr=gen_expr,
-        cutoff_col=cutoff_col,
-    )
+        - If a > 0, under-forecasting ($y > \hat{y}$) is penalized more.
+        - If a < 0, over-forecasting ($\hat{y} > y$) is penalized more.
+        - a must not be 0.
+
+        Args:
+            a (float, optional): Asymmetry parameter. Must be non-zero. Defaults to 1.0.
+        """
+        return self._call(
+            df,
+            models,
+            id_col=id_col,
+            target_col=target_col,
+            cutoff_col=cutoff_col,
+            skipna=skipna,
+            a=a,
+        )
+
+    def _validate(self, df, cols, ctx, params):  # noqa: ARG002
+        if np.isclose(params["a"], 0.0):
+            raise ValueError("Parameter a in Linex loss must be non-zero.")
+
+    def _rows(self, y, pred, params):
+        error = (y - pred) * params["a"]
+        return {"value": error.exp() - error - 1}
+
+
+linex = Linex()
 
 
 def _consecutive_forecast_pairs(
