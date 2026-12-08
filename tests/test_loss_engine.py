@@ -9,7 +9,15 @@ import polars.testing
 import pytest
 
 import utilsforecast.losses as ufl
-from utilsforecast._loss_base import _DEFAULT, Ctx, SeasonalNaive, _run, safe_div
+from utilsforecast._loss_base import (
+    _DEFAULT,
+    Baseline,
+    Ctx,
+    InSampleMean,
+    SeasonalNaive,
+    _run,
+    safe_div,
+)
 from utilsforecast.losses import Loss, _consecutive_forecast_pairs
 
 MODELS = ["m1", "m2"]
@@ -375,6 +383,43 @@ def test_zero_scale_is_null(engine):
     assert res[MODELS].isna().all().all()
     res = _to_pd(_Mase()(df, MODELS, 2, train, zero_division=0.0))
     assert (res[MODELS] == 0.0).all().all()
+
+
+def _scale_ctx(train_df=None):
+    return Ctx("unique_id", "y", "cutoff", "ds", train_df, True, None)
+
+
+def _sorted_pd(df, cols):
+    res = _to_pd(nw.to_native(df)).sort_values(cols).reset_index(drop=True)
+    res.columns.name = None  # pandas group_by leaves an empty name
+    return res
+
+
+@pytest.mark.parametrize("engine", ["pandas", "polars"])
+@pytest.mark.parametrize("cutoff", [True, False])
+def test_in_sample_mean_scale(engine, cutoff):
+    df, train = _scale_data(cutoff)
+    keys = ["cutoff", "unique_id"] if cutoff else ["unique_id"]
+    if cutoff:
+        windows = df[keys].drop_duplicates().merge(train, on="unique_id")
+        windows = windows[windows["ds"] <= windows["cutoff"]]
+    else:
+        windows = train
+    exp = windows.groupby(keys, as_index=False)["y"].mean()
+    exp = exp.rename(columns={"y": "scale"})
+    df, train = _engine(engine, df, train)
+    res = InSampleMean().compute(nw.from_native(df), _scale_ctx(train), {})
+    pd.testing.assert_frame_equal(_sorted_pd(res, keys)[[*keys, "scale"]], exp)
+
+
+@pytest.mark.parametrize("engine", ["pandas", "polars"])
+def test_baseline_scale(engine):
+    df = _frame(engine)
+    res = Baseline(ufl.mae).compute(
+        nw.from_native(df), _scale_ctx(), {"baseline": "m2"}
+    )
+    exp = _to_pd(ufl.mae(df, ["m2"])).rename(columns={"m2": "scale"})
+    pd.testing.assert_frame_equal(_sorted_pd(res, ["cutoff", "unique_id"]), exp)
 
 
 class _Fpc(Loss):

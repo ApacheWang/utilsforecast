@@ -298,6 +298,44 @@ class SeasonalNaive(Scale):
         return nw.from_native(scale, eager_only=True).rename({_LAG: "scale"})
 
 
+class InSampleMean(Scale):
+    """Mean of the target over each training window."""
+
+    def compute(
+        self,
+        df: nw.DataFrame,
+        ctx: Ctx,
+        params: Mapping[str, Any],  # noqa: ARG002
+    ) -> nw.DataFrame:
+        train = _train_windows(df, ctx)
+        group_cols = _get_group_cols(df, ctx.id_col, ctx.cutoff_col)
+        y = nw.col(ctx.target_col).cast(nw.Float64).fill_nan(None)
+        train = train.select(*group_cols, y.alias("scale"))
+        return train.group_by(*group_cols).agg(nw.col("scale").mean())
+
+
+class Baseline(Scale):
+    """`loss` of the `params["baseline"]` column over each group."""
+
+    def __init__(self, loss: Loss):
+        self.loss = loss
+
+    def compute(
+        self, df: nw.DataFrame, ctx: Ctx, params: Mapping[str, Any]
+    ) -> nw.DataFrame:
+        baseline = params["baseline"]
+        group_cols = _get_group_cols(df, ctx.id_col, ctx.cutoff_col)
+        scale = self.loss._call(
+            df.select(*group_cols, ctx.target_col, baseline).to_native(),
+            [baseline],
+            id_col=ctx.id_col,
+            target_col=ctx.target_col,
+            cutoff_col=ctx.cutoff_col,
+            skipna=True,
+        )
+        return nw.from_native(scale, eager_only=True).rename({baseline: "scale"})
+
+
 # ---------------------------------------------------------------------------
 # 2. The engine
 # ---------------------------------------------------------------------------

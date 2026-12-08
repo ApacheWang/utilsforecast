@@ -1265,3 +1265,147 @@ def test_mqloss_mean_of_per_quantile_means(engine):
         df = pl.from_pandas(df, nan_to_null=False)
     res = ufl.mqloss(df, {"m": ["lo", "hi"]}, [0.1, 0.9])["m"].item()
     np.testing.assert_allclose(res, (0.9 + 0.45) / 2)
+
+
+SCALED_LOSSES = [
+    "mase",
+    "msse",
+    "rmsse",
+    "spis",
+    "rmae",
+    "scaled_quantile_loss",
+    "scaled_mqloss",
+    "scaled_crps",
+]
+
+
+@pytest.mark.parametrize("name", SCALED_LOSSES)
+def test_scaled_loss_is_instance(name):
+    loss = getattr(ufl, name)
+    assert isinstance(loss, ufl.Loss)
+    assert loss.__name__ == name
+    assert loss.ratio
+
+
+def _maybe_pl(df, engine):
+    if engine == "polars":
+        import polars as pl
+
+        return pl.from_pandas(df, nan_to_null=False)
+    return df
+
+
+def test_rmae_polars_nan_baseline_raises():
+    # #348: polars keeps NaN as a value; the check must still see it
+    import polars as pl
+
+    df = pd.DataFrame(
+        {"unique_id": ["a", "a"], "y": [1.0, 2.0], "m": [1.0, 2.0], "b": [1.0, np.nan]}
+    )
+    with pytest.raises(ValueError, match="contains NaNs"):
+        ufl.rmae(pl.from_pandas(df, nan_to_null=False), ["m"], "b")
+
+
+@pytest.mark.parametrize("engine", ["pandas", "polars"])
+def test_scaled_crps_missing_values(engine):
+    # rows 1 (q90 missing) and 2 (y missing) are excluded from both sums.
+    # row 0: q10 loss 0.1 * 1, q90 loss 0.1 * 1 -> mean 0.1
+    # row 3: q10 loss 0.9 * 1, q90 loss 0.1 * 1 -> mean 0.5
+    df = pd.DataFrame(
+        {
+            "unique_id": ["a"] * 4,
+            "y": [1.0, 2.0, np.nan, 4.0],
+            "q10": [0.0, 1.0, 1.0, 5.0],
+            "q90": [2.0, np.nan, 3.0, 5.0],
+        }
+    )
+    expected = 2 * (0.1 + 0.5) / (1.0 + 4.0)
+    res = ufl.scaled_crps(_maybe_pl(df, engine), {"m": ["q10", "q90"]}, [0.1, 0.9])
+    np.testing.assert_allclose(nw.from_native(res)["m"].item(), expected)
+
+
+@pytest.mark.parametrize("engine", ["pandas", "polars"])
+def test_scaled_crps_zero_division(engine):
+    # sum|y| == 0: null by default (no eps), zero_division sets the value
+    df = pd.DataFrame(
+        {"unique_id": ["a"] * 2, "y": [0.0, 0.0], "q10": 0.0, "q90": 1.0}
+    )
+    df = _maybe_pl(df, engine)
+    models = {"m": ["q10", "q90"]}
+    res = nw.from_native(ufl.scaled_crps(df, models, [0.1, 0.9]))["m"].item()
+    assert res is None or np.isnan(res)
+    res = ufl.scaled_crps(df, models, [0.1, 0.9], zero_division=0.0)
+    assert nw.from_native(res)["m"].item() == 0.0
+
+
+def _scaled_frames(engine, train_y):
+    df = pd.DataFrame(
+        {
+            "unique_id": ["a", "a", "b", "b"],
+            "ds": [4, 5, 4, 5],
+            "y": [1.0, 2.0, 3.0, 4.0],
+            "m": [2.0, 2.0, 2.0, 2.0],
+            "m-lo-80": [0.0, 1.0, 2.0, 3.0],
+            "m-hi-80": [2.0, 3.0, 4.0, 5.0],
+        }
+    )
+    train = pd.DataFrame(
+        {"unique_id": ["a"] * 4 + ["b"] * 4, "ds": list(range(4)) * 2, "y": train_y}
+    )
+    return _maybe_pl(df, engine), _maybe_pl(train, engine)
+
+
+TRAIN_LOSSES = [
+    partial(ufl.mase, models=["m"], seasonality=1),
+    partial(ufl.msse, models=["m"], seasonality=1),
+    partial(ufl.rmsse, models=["m"], seasonality=1),
+    partial(ufl.spis, models=["m"]),
+    partial(ufl.scaled_quantile_loss, models={"m": "m-lo-80"}, seasonality=1, q=0.1),
+    partial(
+        ufl.scaled_mqloss,
+        models={"m": ["m-lo-80", "m-hi-80"]},
+        quantiles=[0.1, 0.9],
+        seasonality=1,
+    ),
+]
+
+
+@pytest.mark.parametrize("engine", ["pandas", "polars"])
+@pytest.mark.parametrize("loss", TRAIN_LOSSES)
+def test_mase_missing_train_series_raises(engine, loss):
+    # series missing from train_df raise instead of being dropped by a join
+    df, train = _scaled_frames(engine, [1.0, 2.0, 4.0, 7.0] * 2)
+    train = nw.from_native(train).filter(nw.col("unique_id") == "a").to_native()
+    with pytest.raises(ValueError, match="missing from the train_df: {'b'}"):
+        loss(df=df, train_df=train)
+
+
+@pytest.mark.parametrize("engine", ["pandas", "polars"])
+@pytest.mark.parametrize("loss", TRAIN_LOSSES[:3] + TRAIN_LOSSES[4:])
+def test_mase_zero_scale_is_null(engine, loss):
+    # a constant train series has a zero seasonal naive error: null, was inf
+    df, train = _scaled_frames(engine, [3.0] * 8)
+    res = nw.from_native(loss(df=df, train_df=train))["m"].to_list()
+    assert all(v is None or np.isnan(v) for v in res)
+    res = nw.from_native(loss(df=df, train_df=train, zero_division=0.0))
+    assert res["m"].to_list() == [0.0, 0.0]
+
+
+@pytest.mark.parametrize("engine", ["pandas", "polars"])
+def test_spis_zero_scale_is_null(engine):
+    df, train = _scaled_frames(engine, [0.0] * 8)
+    res = nw.from_native(ufl.spis(df, ["m"], train))["m"].to_list()
+    assert all(v is None or np.isnan(v) for v in res)
+
+
+@pytest.mark.parametrize("engine", ["pandas", "polars"])
+def test_spis_all_missing_is_null(engine):
+    # min-count 1: series a has no valid rows. b: (1 + 2) / mean(1, 2, 4, 7)
+    df, train = _scaled_frames(engine, [1.0, 2.0, 4.0, 7.0] * 2)
+    df = nw.from_native(df)
+    df = df.with_columns(
+        m=nw.when(nw.col("unique_id") == "a").then(None).otherwise(nw.col("m"))
+    ).to_native()
+    res = nw.from_native(ufl.spis(df, ["m"], train))["m"].to_list()
+    assert res[0] is None or np.isnan(res[0])
+    np.testing.assert_allclose(res[1], 3 / 3.5)

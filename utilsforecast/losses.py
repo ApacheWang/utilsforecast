@@ -38,7 +38,15 @@ import narwhals.stable.v2 as nw
 import numpy as np
 from narwhals.stable.v2.typing import IntoDataFrameT
 
-from ._loss_base import _DEFAULT, Loss, _get_group_cols, safe_div
+from ._loss_base import (
+    _DEFAULT,
+    Baseline,
+    InSampleMean,
+    Loss,
+    SeasonalNaive,
+    _get_group_cols,
+    safe_div,
+)
 
 
 def _base_docstring(*args, **kwargs) -> Callable:
@@ -339,61 +347,59 @@ class PIS(Loss):
 pis = PIS()
 
 
-def spis(
-    df: IntoDataFrameT,
-    models: List[str],
-    train_df: IntoDataFrameT,
-    id_col: str = "unique_id",
-    target_col: str = "y",
-    cutoff_col: str = "cutoff",
-    time_col: str = "ds",
-) -> IntoDataFrameT:
-    """
-    Compute the scaled Absolute Periods In Stock (sAPIS) for one or multiple models.
+class SPIS(PIS):
+    name = "spis"
+    needs_train = True
+    ratio = True
+    scale = InSampleMean()
 
-    The sPIS metric scales the sum of absolute forecast errors by the mean in-sample demand,
-    yielding a scale-independent bias measure that can be aggregated across series.
+    def __call__(
+        self,
+        df: IntoDataFrameT,
+        models: List[str],
+        train_df: IntoDataFrameT,
+        id_col: str = "unique_id",
+        target_col: str = "y",
+        cutoff_col: str = "cutoff",
+        time_col: str = "ds",
+        *,
+        skipna: bool = _DEFAULT,
+        zero_division: Optional[float] = _DEFAULT,
+    ) -> IntoDataFrameT:
+        """
+        Compute the scaled Absolute Periods In Stock (sAPIS) for one or multiple models.
 
-    Args:
-        df (pandas or polars DataFrame): Input dataframe with id, actuals and predictions.
-        models (list of str): Columns that identify the models predictions.
-        train_df (pandas or polars DataFrame): Training dataframe with id and actual values. Must be sorted by time.
-        id_col (str, optional): Column that identifies each serie. Defaults to 'unique_id'.
-        target_col (str, optional): Column that contains the target. Defaults to 'y'.
-        cutoff_col (str, optional): Column that identifies the cutoff point for each forecast cross-validation fold. Defaults to 'cutoff'.
+        The sPIS metric scales the sum of absolute forecast errors by the mean in-sample demand,
+        yielding a scale-independent bias measure that can be aggregated across series.
 
-    Returns:
-        pandas or polars DataFrame: dataframe with one row per id and one column per model.
-    """
+        Args:
+            df (pandas or polars DataFrame): Input dataframe with id, actuals and predictions.
+            models (list of str): Columns that identify the models predictions.
+            train_df (pandas or polars DataFrame): Training dataframe with id and actual values. Must be sorted by time.
+            id_col (str, optional): Column that identifies each serie. Defaults to 'unique_id'.
+            target_col (str, optional): Column that contains the target. Defaults to 'y'.
+            cutoff_col (str, optional): Column that identifies the cutoff point for each forecast cross-validation fold. Defaults to 'cutoff'.
 
-    def gen_expr(_m):
-        return nw.col(target_col).alias("scale")
+        Returns:
+            pandas or polars DataFrame: dataframe with one row per id and one column per model.
+        """
+        return self._call(
+            df,
+            models,
+            id_col=id_col,
+            target_col=target_col,
+            cutoff_col=cutoff_col,
+            time_col=time_col,
+            train_df=train_df,
+            skipna=skipna,
+            zero_division=zero_division,
+        )
 
-    df = nw.from_native(df)
-    train_df = _create_train_with_cutoffs(
-        train_df=train_df,
-        df=df,
-        id_col=id_col,
-        time_col=time_col,
-        cutoff_col=cutoff_col,
-    )
-    scales = _nw_agg_expr(
-        df=train_df,
-        models=["unused"],
-        id_col=id_col,
-        cutoff_col=cutoff_col,
-        gen_expr=gen_expr,
-    )
-    raw = pis(
-        df=df,
-        models=models,
-        id_col=id_col,
-        target_col=target_col,
-        cutoff_col=cutoff_col,
-    )
-    return _scale_loss(
-        df=raw, models=models, scales=scales, id_col=id_col, cutoff_col=cutoff_col
-    )
+    def _finalize(self, g, params):  # noqa: ARG002
+        return safe_div(g["value"], g.scale, g.ctx.zero_division)
+
+
+spis = SPIS()
 
 
 def _zero_to_nan(series):
@@ -485,119 +491,127 @@ class SMAPE(Loss):
 smape = SMAPE()
 
 
-def mase(
-    df: IntoDataFrameT,
-    models: List[str],
-    seasonality: int,
-    train_df: IntoDataFrameT,
-    id_col: str = "unique_id",
-    target_col: str = "y",
-    cutoff_col: str = "cutoff",
-    time_col: str = "ds",
-) -> IntoDataFrameT:
-    """Mean Absolute Scaled Error (MASE)
+class MASE(MAE):
+    name = "mase"
+    needs_train = True
+    ratio = True
+    scale = SeasonalNaive(mae)
 
-    MASE measures the relative prediction
-    accuracy of a forecasting method by comparinng the mean absolute errors
-    of the prediction and the observed value against the mean
-    absolute errors of the seasonal naive model.
-    The MASE partially composed the Overall Weighted Average (OWA),
-    used in the M4 Competition.
+    def __call__(
+        self,
+        df: IntoDataFrameT,
+        models: List[str],
+        seasonality: int,
+        train_df: IntoDataFrameT,
+        id_col: str = "unique_id",
+        target_col: str = "y",
+        cutoff_col: str = "cutoff",
+        time_col: str = "ds",
+        *,
+        skipna: bool = _DEFAULT,
+        zero_division: Optional[float] = _DEFAULT,
+    ) -> IntoDataFrameT:
+        """Mean Absolute Scaled Error (MASE)
 
-    Args:
-        df (pandas or polars DataFrame): Input dataframe with id, actuals and predictions.
-        models (list of str): Columns that identify the models predictions.
-        seasonality (int): Main frequency of the time series;
-            Hourly 24, Daily 7, Weekly 52, Monthly 12, Quarterly 4, Yearly 1.
-        train_df (pandas or polars DataFrame): Training dataframe with id and actual values. Must be sorted by time.
-        id_col (str, optional): Column that identifies each serie. Defaults to 'unique_id'.
-        target_col (str, optional): Column that contains the target. Defaults to 'y'.
-        cutoff_col (str, optional): Column that identifies the cutoff point for each forecast cross-validation fold. Defaults to 'cutoff'.
+        MASE measures the relative prediction
+        accuracy of a forecasting method by comparinng the mean absolute errors
+        of the prediction and the observed value against the mean
+        absolute errors of the seasonal naive model.
+        The MASE partially composed the Overall Weighted Average (OWA),
+        used in the M4 Competition.
 
-    Returns:
-        pandas or polars DataFrame: dataframe with one row per id and one column per model.
+        Args:
+            df (pandas or polars DataFrame): Input dataframe with id, actuals and predictions.
+            models (list of str): Columns that identify the models predictions.
+            seasonality (int): Main frequency of the time series;
+                Hourly 24, Daily 7, Weekly 52, Monthly 12, Quarterly 4, Yearly 1.
+            train_df (pandas or polars DataFrame): Training dataframe with id and actual values. Must be sorted by time.
+            id_col (str, optional): Column that identifies each serie. Defaults to 'unique_id'.
+            target_col (str, optional): Column that contains the target. Defaults to 'y'.
+            cutoff_col (str, optional): Column that identifies the cutoff point for each forecast cross-validation fold. Defaults to 'cutoff'.
 
-    References:
-        [1] https://robjhyndman.com/papers/mase.pdf
-    """
-    group_cols = _get_group_cols(df=df, id_col=id_col, cutoff_col=cutoff_col)
+        Returns:
+            pandas or polars DataFrame: dataframe with one row per id and one column per model.
 
-    def scale_expr(_m):
-        lagged = nw.col(target_col).shift(seasonality).over(group_cols)
-        return (nw.col(target_col) - lagged).abs().alias("scale")
+        References:
+            [1] https://robjhyndman.com/papers/mase.pdf
+        """
+        return self._call(
+            df,
+            models,
+            id_col=id_col,
+            target_col=target_col,
+            cutoff_col=cutoff_col,
+            time_col=time_col,
+            train_df=train_df,
+            skipna=skipna,
+            zero_division=zero_division,
+            seasonality=seasonality,
+        )
 
-    mae_df = mae(
-        df=df,
-        models=models,
-        id_col=id_col,
-        target_col=target_col,
-        cutoff_col=cutoff_col,
-    )
-    train_df = _create_train_with_cutoffs(
-        train_df=train_df,
-        df=df,
-        id_col=id_col,
-        time_col=time_col,
-        cutoff_col=cutoff_col,
-    )
-
-    scales = _nw_agg_expr(
-        df=train_df,
-        models=["unused"],
-        id_col=id_col,
-        gen_expr=scale_expr,
-        cutoff_col=cutoff_col,
-    )
-    return _scale_loss(
-        df=mae_df,
-        models=models,
-        scales=scales,
-        id_col=id_col,
-        cutoff_col=cutoff_col,
-    )
+    def _finalize(self, g, params):  # noqa: ARG002
+        return safe_div(g["value"], g.scale, g.ctx.zero_division)
 
 
-def rmae(
-    df: IntoDataFrameT,
-    models: List[str],
-    baseline: str,
-    id_col: str = "unique_id",
-    target_col: str = "y",
-    cutoff_col: str = "cutoff",
-) -> IntoDataFrameT:
-    """Relative Mean Absolute Error (RMAE)
+mase = MASE()
 
-    Calculates the RAME between two sets of forecasts (from two different forecasting methods).
-    A number smaller than one implies that the forecast in the
-    numerator is better than the forecast in the denominator.
 
-    Args:
-        df (pandas or polars DataFrame): Input dataframe with id, times, actuals and predictions.
-        models (list of str): Columns that identify the models predictions.
-        baseline (str): Column that identifies the baseline model predictions.
-        id_col (str, optional): Column that identifies each serie. Defaults to 'unique_id'.
-        target_col (str, optional): Column that contains the target. Defaults to 'y'.
-        cutoff_col (str, optional): Column that identifies the cutoff point for each forecast cross-validation fold. Defaults to 'cutoff'.
+class RMAE(MAE):
+    name = "rmae"
+    ratio = True
+    scale = Baseline(mae)
 
-    Returns:
-        pandas or polars DataFrame: dataframe with one row per id and one column per model.
-    """
-    df = nw.from_native(df)
-    if df[baseline].is_null().any():
-        raise ValueError(f"baseline model ({baseline}) contains NaNs.")
-    mae_df = mae(df, models, id_col, target_col, cutoff_col)
-    scales = (
-        nw.from_native(mae(df, [baseline], id_col, target_col, cutoff_col))
-        .rename({baseline: "scale"})
-        .with_columns(scale=_zero_to_nan(nw.col("scale")))
-    )
-    return _scale_loss(
-        df=mae_df,
-        models=models,
-        scales=scales,
-        id_col=id_col,
-        cutoff_col=cutoff_col,
-    )
+    def __call__(
+        self,
+        df: IntoDataFrameT,
+        models: List[str],
+        baseline: str,
+        id_col: str = "unique_id",
+        target_col: str = "y",
+        cutoff_col: str = "cutoff",
+        *,
+        skipna: bool = _DEFAULT,
+        zero_division: Optional[float] = _DEFAULT,
+    ) -> IntoDataFrameT:
+        """Relative Mean Absolute Error (RMAE)
+
+        Calculates the RAME between two sets of forecasts (from two different forecasting methods).
+        A number smaller than one implies that the forecast in the
+        numerator is better than the forecast in the denominator.
+
+        Args:
+            df (pandas or polars DataFrame): Input dataframe with id, times, actuals and predictions.
+            models (list of str): Columns that identify the models predictions.
+            baseline (str): Column that identifies the baseline model predictions.
+            id_col (str, optional): Column that identifies each serie. Defaults to 'unique_id'.
+            target_col (str, optional): Column that contains the target. Defaults to 'y'.
+            cutoff_col (str, optional): Column that identifies the cutoff point for each forecast cross-validation fold. Defaults to 'cutoff'.
+
+        Returns:
+            pandas or polars DataFrame: dataframe with one row per id and one column per model.
+        """
+        return self._call(
+            df,
+            models,
+            id_col=id_col,
+            target_col=target_col,
+            cutoff_col=cutoff_col,
+            skipna=skipna,
+            zero_division=zero_division,
+            baseline=baseline,
+        )
+
+    def _validate(self, df, cols, ctx, params):  # noqa: ARG002
+        baseline = df[params["baseline"]]
+        nan = baseline.dtype.is_float() and baseline.is_nan().any()
+        if baseline.is_null().any() or nan:
+            raise ValueError(f"baseline model ({params['baseline']}) contains NaNs.")
+
+    def _finalize(self, g, params):  # noqa: ARG002
+        return safe_div(g["value"], g.scale, g.ctx.zero_division)
+
+
+rmae = RMAE()
 
 
 class ND(Loss):
@@ -685,105 +699,127 @@ class WAPE(ND):
 wape = WAPE()
 
 
-def msse(
-    df: IntoDataFrameT,
-    models: List[str],
-    seasonality: int,
-    train_df: IntoDataFrameT,
-    id_col: str = "unique_id",
-    target_col: str = "y",
-    cutoff_col: str = "cutoff",
-    time_col: str = "ds",
-) -> IntoDataFrameT:
-    """Mean Squared Scaled Error (MSSE)
+class MSSE(MSE):
+    name = "msse"
+    needs_train = True
+    ratio = True
+    scale = SeasonalNaive(mse)
 
-    MSSE measures the relative prediction
-    accuracy of a forecasting method by comparinng the mean squared errors
-    of the prediction and the observed value against the mean
-    squared errors of the seasonal naive model.
+    def __call__(
+        self,
+        df: IntoDataFrameT,
+        models: List[str],
+        seasonality: int,
+        train_df: IntoDataFrameT,
+        id_col: str = "unique_id",
+        target_col: str = "y",
+        cutoff_col: str = "cutoff",
+        time_col: str = "ds",
+        *,
+        skipna: bool = _DEFAULT,
+        zero_division: Optional[float] = _DEFAULT,
+    ) -> IntoDataFrameT:
+        """Mean Squared Scaled Error (MSSE)
 
-    Args:
-        df (pandas or polars DataFrame): Input dataframe with id, actuals and predictions.
-        models (list of str): Columns that identify the models predictions.
-        seasonality (int): Main frequency of the time series;
-            Hourly 24, Daily 7, Weekly 52, Monthly 12, Quarterly 4, Yearly 1.
-        train_df (pandas or polars DataFrame): Training dataframe with id and actual values. Must be sorted by time.
-        id_col (str, optional): Column that identifies each serie. Defaults to 'unique_id'.
-        target_col (str, optional): Column that contains the target. Defaults to 'y'.
-        cutoff_col (str, optional): Column that identifies the cutoff point for each forecast cross-validation fold. Defaults to 'cutoff'.
+        MSSE measures the relative prediction
+        accuracy of a forecasting method by comparinng the mean squared errors
+        of the prediction and the observed value against the mean
+        squared errors of the seasonal naive model.
 
-    Returns:
-        pandas or polars DataFrame: dataframe with one row per id and one column per model.
+        Args:
+            df (pandas or polars DataFrame): Input dataframe with id, actuals and predictions.
+            models (list of str): Columns that identify the models predictions.
+            seasonality (int): Main frequency of the time series;
+                Hourly 24, Daily 7, Weekly 52, Monthly 12, Quarterly 4, Yearly 1.
+            train_df (pandas or polars DataFrame): Training dataframe with id and actual values. Must be sorted by time.
+            id_col (str, optional): Column that identifies each serie. Defaults to 'unique_id'.
+            target_col (str, optional): Column that contains the target. Defaults to 'y'.
+            cutoff_col (str, optional): Column that identifies the cutoff point for each forecast cross-validation fold. Defaults to 'cutoff'.
 
-    References:
-        [1] https://otexts.com/fpp3/accuracy.html
-    """
-    mse_df = mse(
-        df=df,
-        models=models,
-        id_col=id_col,
-        target_col=target_col,
-        cutoff_col=cutoff_col,
-    )
-    train_df = _create_train_with_cutoffs(
-        train_df=train_df,
-        df=df,
-        id_col=id_col,
-        time_col=time_col,
-        cutoff_col=cutoff_col,
-    )
-    train_group_cols = _get_group_cols(
-        df=train_df, id_col=id_col, cutoff_col=cutoff_col
-    )
-    baseline = train_df.with_columns(
-        scale=nw.col(target_col).shift(seasonality).over(*train_group_cols)
-    )
-    scales = mse(
-        df=baseline,
-        models=["scale"],
-        id_col=id_col,
-        target_col=target_col,
-        cutoff_col=cutoff_col,
-    )
-    return _scale_loss(
-        df=mse_df,
-        scales=scales,
-        models=models,
-        id_col=id_col,
-        cutoff_col=cutoff_col,
-    )
+        Returns:
+            pandas or polars DataFrame: dataframe with one row per id and one column per model.
+
+        References:
+            [1] https://otexts.com/fpp3/accuracy.html
+        """
+        return self._call(
+            df,
+            models,
+            id_col=id_col,
+            target_col=target_col,
+            cutoff_col=cutoff_col,
+            time_col=time_col,
+            train_df=train_df,
+            skipna=skipna,
+            zero_division=zero_division,
+            seasonality=seasonality,
+        )
+
+    def _finalize(self, g, params):  # noqa: ARG002
+        return safe_div(g["value"], g.scale, g.ctx.zero_division)
 
 
-def rmsse(
-    df: IntoDataFrameT,
-    models: List[str],
-    seasonality: int,
-    train_df: IntoDataFrameT,
-    id_col: str = "unique_id",
-    target_col: str = "y",
-    cutoff_col: str = "cutoff",
-    time_col: str = "ds",
-) -> IntoDataFrameT:
-    res = msse(
-        df,
-        models=models,
-        seasonality=seasonality,
-        train_df=train_df,
-        id_col=id_col,
-        target_col=target_col,
-        cutoff_col=cutoff_col,
-        time_col=time_col,
-    )
-    return (
-        nw.from_native(res)
-        .with_columns(*[nw.col(m).sqrt() for m in models])
-        .to_native()
-    )
+msse = MSSE()
 
 
-rmsse.__doc__ = msse.__doc__.replace(  # type: ignore[union-attr]
-    "Mean Squared Scaled Error (MSSE)", "Root Mean Squared Scaled Error (RMSSE)"
-)
+class RMSSE(MSSE):
+    name = "rmsse"
+
+    def __call__(
+        self,
+        df: IntoDataFrameT,
+        models: List[str],
+        seasonality: int,
+        train_df: IntoDataFrameT,
+        id_col: str = "unique_id",
+        target_col: str = "y",
+        cutoff_col: str = "cutoff",
+        time_col: str = "ds",
+        *,
+        skipna: bool = _DEFAULT,
+        zero_division: Optional[float] = _DEFAULT,
+    ) -> IntoDataFrameT:
+        """Root Mean Squared Scaled Error (RMSSE)
+
+        MSSE measures the relative prediction
+        accuracy of a forecasting method by comparinng the mean squared errors
+        of the prediction and the observed value against the mean
+        squared errors of the seasonal naive model.
+
+        Args:
+            df (pandas or polars DataFrame): Input dataframe with id, actuals and predictions.
+            models (list of str): Columns that identify the models predictions.
+            seasonality (int): Main frequency of the time series;
+                Hourly 24, Daily 7, Weekly 52, Monthly 12, Quarterly 4, Yearly 1.
+            train_df (pandas or polars DataFrame): Training dataframe with id and actual values. Must be sorted by time.
+            id_col (str, optional): Column that identifies each serie. Defaults to 'unique_id'.
+            target_col (str, optional): Column that contains the target. Defaults to 'y'.
+            cutoff_col (str, optional): Column that identifies the cutoff point for each forecast cross-validation fold. Defaults to 'cutoff'.
+
+        Returns:
+            pandas or polars DataFrame: dataframe with one row per id and one column per model.
+
+        References:
+            [1] https://otexts.com/fpp3/accuracy.html
+        """
+        return self._call(
+            df,
+            models,
+            id_col=id_col,
+            target_col=target_col,
+            cutoff_col=cutoff_col,
+            time_col=time_col,
+            train_df=train_df,
+            skipna=skipna,
+            zero_division=zero_division,
+            seasonality=seasonality,
+        )
+
+    def _finalize(self, g, params):
+        return super()._finalize(g, params).sqrt()
+
+
+rmsse = RMSSE()
 
 
 class QuantileLoss(Loss):
@@ -836,79 +872,73 @@ class QuantileLoss(Loss):
 quantile_loss = QuantileLoss()
 
 
-def scaled_quantile_loss(
-    df: IntoDataFrameT,
-    models: Dict[str, str],
-    seasonality: int,
-    train_df: IntoDataFrameT,
-    q: float = 0.5,
-    id_col: str = "unique_id",
-    target_col: str = "y",
-    cutoff_col: str = "cutoff",
-    time_col: str = "ds",
-) -> IntoDataFrameT:
-    """Scaled Quantile Loss (SQL)
+class ScaledQuantileLoss(QuantileLoss):
+    name = "scaled_quantile_loss"
+    needs_train = True
+    ratio = True
+    scale = SeasonalNaive(mae)
 
-    SQL measures the deviation of a quantile forecast scaled by
-    the mean absolute errors of the seasonal naive model.
-    By weighting the absolute deviation in a non symmetric way, the
-    loss pays more attention to under or over estimation.
-    A common value for q is 0.5 for the deviation from the median.
-    This was the official measure used in the M5 Uncertainty competition
-    with seasonality = 1.
+    def __call__(  # type: ignore[override]
+        self,
+        df: IntoDataFrameT,
+        models: Dict[str, str],
+        seasonality: int,
+        train_df: IntoDataFrameT,
+        q: float = 0.5,
+        id_col: str = "unique_id",
+        target_col: str = "y",
+        cutoff_col: str = "cutoff",
+        time_col: str = "ds",
+        *,
+        skipna: bool = _DEFAULT,
+        zero_division: Optional[float] = _DEFAULT,
+    ) -> IntoDataFrameT:
+        """Scaled Quantile Loss (SQL)
 
-    Args:
-        df (pandas or polars DataFrame): Input dataframe with id, times, actuals and predictions.
-        models (dict from str to str): Mapping from model name to the model predictions for the specified quantile.
-        seasonality (int): Main frequency of the time series;
-            Hourly 24, Daily 7, Weekly 52, Monthly 12, Quarterly 4, Yearly 1.
-        train_df (pandas or polars DataFrame): Training dataframe with id and actual values. Must be sorted by time.
-        q (float, optional): Quantile for the predictions' comparison. Defaults to 0.5.
-        id_col (str, optional): Column that identifies each serie. Defaults to 'unique_id'.
-        target_col (str, optional): Column that contains the target. Defaults to 'y'.
-        cutoff_col (str, optional): Column that identifies the cutoff point for each forecast cross-validation fold. Defaults to 'cutoff'.
+        SQL measures the deviation of a quantile forecast scaled by
+        the mean absolute errors of the seasonal naive model.
+        By weighting the absolute deviation in a non symmetric way, the
+        loss pays more attention to under or over estimation.
+        A common value for q is 0.5 for the deviation from the median.
+        This was the official measure used in the M5 Uncertainty competition
+        with seasonality = 1.
 
-    Returns:
-        pandas or polars DataFrame: dataframe with one row per id and one column per model.
+        Args:
+            df (pandas or polars DataFrame): Input dataframe with id, times, actuals and predictions.
+            models (dict from str to str): Mapping from model name to the model predictions for the specified quantile.
+            seasonality (int): Main frequency of the time series;
+                Hourly 24, Daily 7, Weekly 52, Monthly 12, Quarterly 4, Yearly 1.
+            train_df (pandas or polars DataFrame): Training dataframe with id and actual values. Must be sorted by time.
+            q (float, optional): Quantile for the predictions' comparison. Defaults to 0.5.
+            id_col (str, optional): Column that identifies each serie. Defaults to 'unique_id'.
+            target_col (str, optional): Column that contains the target. Defaults to 'y'.
+            cutoff_col (str, optional): Column that identifies the cutoff point for each forecast cross-validation fold. Defaults to 'cutoff'.
 
-    References:
-        [1] https://www.sciencedirect.com/science/article/pii/S0169207021001722
-    """
-    qloss_df = quantile_loss(
-        df=df,
-        models=models,
-        q=q,
-        id_col=id_col,
-        target_col=target_col,
-        cutoff_col=cutoff_col,
-    )
-    train_df = _create_train_with_cutoffs(
-        train_df=train_df,
-        df=df,
-        id_col=id_col,
-        time_col=time_col,
-        cutoff_col=cutoff_col,
-    )
-    train_group_cols = _get_group_cols(
-        df=train_df, id_col=id_col, cutoff_col=cutoff_col
-    )
-    baseline = train_df.with_columns(
-        scale=nw.col(target_col).shift(seasonality).over(*train_group_cols)
-    )
-    scales = mae(
-        df=baseline,
-        models=["scale"],
-        id_col=id_col,
-        target_col=target_col,
-        cutoff_col=cutoff_col,
-    )
-    return _scale_loss(
-        df=qloss_df,
-        scales=scales,
-        models=list(models.keys()),
-        id_col=id_col,
-        cutoff_col=cutoff_col,
-    )
+        Returns:
+            pandas or polars DataFrame: dataframe with one row per id and one column per model.
+
+        References:
+            [1] https://www.sciencedirect.com/science/article/pii/S0169207021001722
+        """
+        return self._call(
+            df,
+            models,
+            id_col=id_col,
+            target_col=target_col,
+            cutoff_col=cutoff_col,
+            time_col=time_col,
+            train_df=train_df,
+            skipna=skipna,
+            zero_division=zero_division,
+            seasonality=seasonality,
+            q=q,
+        )
+
+    def _finalize(self, g, params):  # noqa: ARG002
+        return safe_div(g["value"], g.scale, g.ctx.zero_division)
+
+
+scaled_quantile_loss = ScaledQuantileLoss()
 
 
 class MQLoss(Loss):
@@ -981,84 +1011,78 @@ class MQLoss(Loss):
 mqloss = MQLoss()
 
 
-def scaled_mqloss(
-    df: IntoDataFrameT,
-    models: Dict[str, List[str]],
-    quantiles: np.ndarray,
-    seasonality: int,
-    train_df: IntoDataFrameT,
-    id_col: str = "unique_id",
-    target_col: str = "y",
-    cutoff_col: str = "cutoff",
-    time_col: str = "ds",
-) -> IntoDataFrameT:
-    """Scaled Multi-Quantile loss (SMQL)
+class ScaledMQLoss(MQLoss):
+    name = "scaled_mqloss"
+    needs_train = True
+    ratio = True
+    scale = SeasonalNaive(mae)
 
-    SMQL calculates the average multi-quantile Loss for
-    a given set of quantiles, based on the absolute
-    difference between predicted quantiles and observed values
-    scaled by the mean absolute errors of the seasonal naive model.
-    The limit behavior of MQL allows to measure the accuracy
-    of a full predictive distribution with
-    the continuous ranked probability score (CRPS). This can be achieved
-    through a numerical integration technique, that discretizes the quantiles
-    and treats the CRPS integral with a left Riemann approximation, averaging over
-    uniformly distanced quantiles.
-    This was the official measure used in the M5 Uncertainty competition
-    with seasonality = 1.
+    def __call__(  # type: ignore[override]
+        self,
+        df: IntoDataFrameT,
+        models: Dict[str, List[str]],
+        quantiles: np.ndarray,
+        seasonality: int,
+        train_df: IntoDataFrameT,
+        id_col: str = "unique_id",
+        target_col: str = "y",
+        cutoff_col: str = "cutoff",
+        time_col: str = "ds",
+        *,
+        skipna: bool = _DEFAULT,
+        zero_division: Optional[float] = _DEFAULT,
+    ) -> IntoDataFrameT:
+        """Scaled Multi-Quantile loss (SMQL)
 
-    Args:
-        df (pandas or polars DataFrame): Input dataframe with id, times, actuals and predictions.
-        models (dict from str to list of str): Mapping from model name to the model predictions for each quantile.
-        quantiles (numpy array): Quantiles to compare against.
-        seasonality (int): Main frequency of the time series;
-            Hourly 24, Daily 7, Weekly 52, Monthly 12, Quarterly 4, Yearly 1.
-        train_df (pandas or polars DataFrame): Training dataframe with id and actual values. Must be sorted by time.
-        id_col (str, optional): Column that identifies each serie. Defaults to 'unique_id'.
-        target_col (str, optional): Column that contains the target. Defaults to 'y'.
-        cutoff_col (str, optional): Column that identifies the cutoff point for each forecast cross-validation fold. Defaults to 'cutoff'.
+        SMQL calculates the average multi-quantile Loss for
+        a given set of quantiles, based on the absolute
+        difference between predicted quantiles and observed values
+        scaled by the mean absolute errors of the seasonal naive model.
+        The limit behavior of MQL allows to measure the accuracy
+        of a full predictive distribution with
+        the continuous ranked probability score (CRPS). This can be achieved
+        through a numerical integration technique, that discretizes the quantiles
+        and treats the CRPS integral with a left Riemann approximation, averaging over
+        uniformly distanced quantiles.
+        This was the official measure used in the M5 Uncertainty competition
+        with seasonality = 1.
 
-    Returns:
-        pandas or polars DataFrame: dataframe with one row per id and one column per model.
+        Args:
+            df (pandas or polars DataFrame): Input dataframe with id, times, actuals and predictions.
+            models (dict from str to list of str): Mapping from model name to the model predictions for each quantile.
+            quantiles (numpy array): Quantiles to compare against.
+            seasonality (int): Main frequency of the time series;
+                Hourly 24, Daily 7, Weekly 52, Monthly 12, Quarterly 4, Yearly 1.
+            train_df (pandas or polars DataFrame): Training dataframe with id and actual values. Must be sorted by time.
+            id_col (str, optional): Column that identifies each serie. Defaults to 'unique_id'.
+            target_col (str, optional): Column that contains the target. Defaults to 'y'.
+            cutoff_col (str, optional): Column that identifies the cutoff point for each forecast cross-validation fold. Defaults to 'cutoff'.
 
-    References:
-        [1] https://www.sciencedirect.com/science/article/pii/S0169207021001722
-    """
-    mql_df = mqloss(
-        df=df,
-        models=models,
-        quantiles=quantiles,
-        id_col=id_col,
-        target_col=target_col,
-        cutoff_col=cutoff_col,
-    )
-    train_df = _create_train_with_cutoffs(
-        train_df=train_df,
-        df=df,
-        id_col=id_col,
-        time_col=time_col,
-        cutoff_col=cutoff_col,
-    )
-    train_group_cols = _get_group_cols(
-        df=train_df, id_col=id_col, cutoff_col=cutoff_col
-    )
-    baseline = train_df.with_columns(
-        scale=nw.col(target_col).shift(seasonality).over(*train_group_cols)
-    )
-    scales = mae(
-        df=baseline,
-        models=["scale"],
-        id_col=id_col,
-        target_col=target_col,
-        cutoff_col=cutoff_col,
-    )
-    return _scale_loss(
-        df=mql_df,
-        scales=scales,
-        models=list(models.keys()),
-        id_col=id_col,
-        cutoff_col=cutoff_col,
-    )
+        Returns:
+            pandas or polars DataFrame: dataframe with one row per id and one column per model.
+
+        References:
+            [1] https://www.sciencedirect.com/science/article/pii/S0169207021001722
+        """
+        return self._call(
+            df,
+            models,
+            id_col=id_col,
+            target_col=target_col,
+            cutoff_col=cutoff_col,
+            time_col=time_col,
+            train_df=train_df,
+            skipna=skipna,
+            zero_division=zero_division,
+            quantiles=quantiles,
+            seasonality=seasonality,
+        )
+
+    def _finalize(self, g, params):
+        return safe_div(super()._finalize(g, params), g.scale, g.ctx.zero_division)
+
+
+scaled_mqloss = ScaledMQLoss()
 
 
 class Coverage(Loss):
@@ -1230,68 +1254,66 @@ class Calibration(Loss):
 calibration = Calibration()
 
 
-def scaled_crps(
-    df: IntoDataFrameT,
-    models: Dict[str, List[str]],
-    quantiles: np.ndarray,
-    id_col: str = "unique_id",
-    target_col: str = "y",
-    cutoff_col: str = "cutoff",
-) -> IntoDataFrameT:
-    """Scaled Continues Ranked Probability Score
+class ScaledCRPS(Loss):
+    name = "scaled_crps"
+    input_kind = "quantiles"
+    agg = "sum"
+    ratio = True
 
-    Calculates a scaled variation of the CRPS, as proposed by Rangapuram (2021),
-    to measure the accuracy of predicted quantiles `y_hat` compared to the observation `y`.
-    This metric averages percentual weighted absolute deviations as
-    defined by the quantile losses.
+    def __call__(
+        self,
+        df: IntoDataFrameT,
+        models: Dict[str, List[str]],
+        quantiles: np.ndarray,
+        id_col: str = "unique_id",
+        target_col: str = "y",
+        cutoff_col: str = "cutoff",
+        *,
+        skipna: bool = _DEFAULT,
+        zero_division: Optional[float] = _DEFAULT,
+    ) -> IntoDataFrameT:
+        """Scaled Continues Ranked Probability Score
 
-    Args:
-        df (pandas or polars DataFrame): Input dataframe with id, times, actuals and predictions.
-        models (dict from str to list of str): Mapping from model name to the model predictions for each quantile.
-        quantiles (numpy array): Quantiles to compare against.
-        id_col (str, optional): Column that identifies each serie. Defaults to 'unique_id'.
-        target_col (str, optional): Column that contains the target. Defaults to 'y'.
-        cutoff_col (str, optional): Column that identifies the cutoff point for each forecast cross-validation fold. Defaults to 'cutoff'.
+        Calculates a scaled variation of the CRPS, as proposed by Rangapuram (2021),
+        to measure the accuracy of predicted quantiles `y_hat` compared to the observation `y`.
+        This metric averages percentual weighted absolute deviations as
+        defined by the quantile losses.
 
-    Returns:
-        pandas or polars DataFrame: dataframe with one row per id and one column per model.
+        Args:
+            df (pandas or polars DataFrame): Input dataframe with id, times, actuals and predictions.
+            models (dict from str to list of str): Mapping from model name to the model predictions for each quantile.
+            quantiles (numpy array): Quantiles to compare against.
+            id_col (str, optional): Column that identifies each serie. Defaults to 'unique_id'.
+            target_col (str, optional): Column that contains the target. Defaults to 'y'.
+            cutoff_col (str, optional): Column that identifies the cutoff point for each forecast cross-validation fold. Defaults to 'cutoff'.
 
-    References:
-        [1] https://proceedings.mlr.press/v139/rangapuram21a.html
-    """
-    df = nw.from_native(df)
-    eps = np.finfo(np.float64).eps
-    quantiles = np.asarray(quantiles)
-    loss = mqloss(
-        df=df,
-        models=models,
-        quantiles=quantiles,
-        id_col=id_col,
-        target_col=target_col,
-        cutoff_col=cutoff_col,
-    )
+        Returns:
+            pandas or polars DataFrame: dataframe with one row per id and one column per model.
 
-    def gen_expr(model):
-        return (2 * nw.col(model) * nw.col("counts") / (nw.col("norm") + eps)).alias(
-            model
+        References:
+            [1] https://proceedings.mlr.press/v139/rangapuram21a.html
+        """
+        return self._call(
+            df,
+            models,
+            id_col=id_col,
+            target_col=target_col,
+            cutoff_col=cutoff_col,
+            skipna=skipna,
+            zero_division=zero_division,
+            quantiles=quantiles,
         )
 
-    group_cols = _get_group_cols(df=df, id_col=id_col, cutoff_col=cutoff_col)
-    stats = (
-        df.with_columns(nw.col(target_col).abs())
-        .group_by(*group_cols)
-        .agg(
-            counts=nw.col(id_col).len(),
-            norm=nw.col(target_col).sum(),
-        )
-    )
-    return _nw_agg_expr(
-        df=nw.from_native(loss).join(stats, on=group_cols),
-        models=list(models.keys()),
-        id_col=id_col,
-        gen_expr=gen_expr,
-        cutoff_col=cutoff_col,
-    )
+    def _rows(self, y, pred, params):
+        quantiles = np.asarray(params["quantiles"])
+        losses = [_pinball_expr(y, p, q) for p, q in zip(pred, quantiles)]
+        return {"ql": nw.mean_horizontal(*losses), "y": y.abs()}
+
+    def _finalize(self, g, params):  # noqa: ARG002
+        return safe_div(2 * g["ql"], g["y"], g.ctx.zero_division)
+
+
+scaled_crps = ScaledCRPS()
 
 
 class TweedieDeviance(Loss):
