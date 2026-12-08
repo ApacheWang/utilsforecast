@@ -83,6 +83,8 @@ class Loss(ABC):
         agg: `"mean"` or `"sum"`, applied to every component per group.
         scale: a `Scale` joined per group, read as `g.scale` in `_finalize`.
         ratio: the loss divides, so it accepts `zero_division`.
+        mask_by_component: a missing prediction masks only the components it
+            makes null, not the whole row (`mqloss`: one component per quantile).
 
     Hooks (only `_rows` is required):
         `_validate(df, cols, ctx, params)`: raise on bad data before anything runs.
@@ -114,6 +116,7 @@ class Loss(ABC):
     agg: str = "mean"  # mean | sum
     scale: Optional[Scale] = None
     ratio: bool = False
+    mask_by_component: bool = False
 
     # -- hooks ---------------------------------------------------------------
 
@@ -349,7 +352,7 @@ def _run(
     rows, components = _compute_rows(
         loss, frame, outputs, target, group_cols, ctx, params
     )
-    rows = _mask_missing_rows(rows, outputs, components)
+    rows = _mask_missing_rows(rows, outputs, components, loss.mask_by_component)
     grouped = _aggregate(rows, loss.agg, outputs, components, group_cols)
     if loss.scale is not None:
         scale = loss.scale.compute(frame, ctx, params).rename({"scale": _SCALE})
@@ -419,7 +422,7 @@ def _compute_rows(
     components = {}
     for out in outputs:
         pred = _pred_exprs(loss.input_kind, out.pred_cols)
-        inputs = target + out.pred_cols
+        inputs = target + ([] if loss.mask_by_component else out.pred_cols)
         if loss.revision:
             update_cols = [f"{c}_update" for c in out.pred_cols]
             pred = (pred, _pred_exprs(loss.input_kind, update_cols))
@@ -434,7 +437,10 @@ def _compute_rows(
 
 
 def _mask_missing_rows(
-    rows: nw.DataFrame, outputs: list[_Output], components: dict[str, list[str]]
+    rows: nw.DataFrame,
+    outputs: list[_Output],
+    components: dict[str, list[str]],
+    by_component: bool,
 ) -> nw.DataFrame:
     schema = rows.schema
     exprs = []
@@ -446,13 +452,16 @@ def _mask_missing_rows(
             if schema[c].is_float():
                 value = value.fill_nan(None)
             values.append(value)
-        missing = _any_true(
-            [nw.col(out.col(_INPUT_MISSING))] + [v.is_null() for v in values]
-        )
-        for c, value in zip(cols, values):
-            exprs.append(nw.when(~missing).then(value).alias(c))
-        exprs.append((~missing).cast(nw.Int64).alias(out.col(_N_VALID)))
-        exprs.append(missing.cast(nw.Int64).alias(out.col(_N_MISSING)))
+        input_missing = nw.col(out.col(_INPUT_MISSING))
+        missing = [_any_true([input_missing, v.is_null()]) for v in values]
+        if not by_component:
+            missing = [_any_true(missing)] * len(values)
+        for c, value, miss in zip(cols, values, missing):
+            exprs.append(nw.when(~miss).then(value).alias(c))
+        # a row is valid if any component is, and missing if any component is
+        all_missing = nw.all_horizontal(*missing, ignore_nulls=False)
+        exprs.append((~all_missing).cast(nw.Int64).alias(out.col(_N_VALID)))
+        exprs.append(_any_true(missing).cast(nw.Int64).alias(out.col(_N_MISSING)))
     return rows.with_columns(exprs)
 
 

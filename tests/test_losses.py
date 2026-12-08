@@ -1190,3 +1190,78 @@ def test_nd_denominator_only_rows_with_model(engine, loss):
         df = pl.from_pandas(df)
     res = nw.from_native(loss(df, ["m1"]))["m1"].item()
     np.testing.assert_allclose(res, 0.5)
+
+
+QUANTILE_INTERVAL_LOSSES = [
+    "quantile_loss",
+    "calibration",
+    "coverage",
+    "winkler_score",
+    "mqloss",
+]
+
+
+@pytest.mark.parametrize("name", QUANTILE_INTERVAL_LOSSES)
+def test_quantile_interval_loss_is_instance(name):
+    loss = getattr(ufl, name)
+    assert isinstance(loss, ufl.Loss)
+    assert loss.__name__ == name
+
+
+@pytest.mark.parametrize(
+    "loss,models,kwargs,expected",
+    [
+        # rows 1 (y missing) and 3 (lo missing) are excluded: [in, out]
+        (ufl.coverage, ["m"], {"level": 80}, 0.5),
+        # widths 2 and 2 + (2 / 0.2) * (3 - 2)
+        (ufl.winkler_score, ["m"], {"level": 80}, 7.0),
+        # only row 1 (y missing) is excluded: [1 <= 2, 3 <= 2, 1 <= 2]
+        (ufl.calibration, {"m": "m-hi-80"}, {}, 2 / 3),
+    ],
+)
+def test_coverage_missing_y_excluded(loss, models, kwargs, expected):
+    # #333: a missing y or bound no longer counts as a miss on pandas
+    import polars as pl
+
+    df = pd.DataFrame(
+        {
+            "unique_id": ["a"] * 4,
+            "y": [1.0, np.nan, 3.0, 1.0],
+            "m-lo-80": [0.0, 0.0, 0.0, np.nan],
+            "m-hi-80": [2.0, 2.0, 2.0, 2.0],
+        }
+    )
+    pd_res = loss(df, models, **kwargs)["m"].item()
+    pl_res = loss(pl.from_pandas(df, nan_to_null=False), models, **kwargs)["m"].item()
+    np.testing.assert_allclose([pd_res, pl_res], expected)
+
+
+def test_mqloss_polars_sorted(multi_quantile_models):
+    series, models = setup_series("polars")
+    res = ufl.mqloss(series, multi_quantile_models, quantiles=np.array([0.1, 0.9]))
+    assert res["unique_id"].to_list() == sorted(res["unique_id"].to_list())
+
+
+@pytest.mark.parametrize("engine", ["pandas", "polars"])
+def test_mqloss_accepts_list_quantiles(engine, multi_quantile_models):
+    series, models = setup_series(engine)
+    expected = ufl.mqloss(series, multi_quantile_models, np.array([0.1, 0.9]))
+    actual = ufl.mqloss(series, multi_quantile_models, [0.1, 0.9])
+    np.testing.assert_allclose(
+        nw.from_native(actual)[models].to_numpy(),
+        nw.from_native(expected)[models].to_numpy(),
+    )
+
+
+@pytest.mark.parametrize("engine", ["pandas", "polars"])
+def test_mqloss_mean_of_per_quantile_means(engine):
+    # q=0.1 over its one valid row: 0.9; q=0.9 over both rows: (0.9 + 0) / 2
+    df = pd.DataFrame(
+        {"unique_id": ["a", "a"], "y": [1.0, 1.0], "lo": [2.0, np.nan], "hi": [0.0, 1.0]}
+    )
+    if engine == "polars":
+        import polars as pl
+
+        df = pl.from_pandas(df, nan_to_null=False)
+    res = ufl.mqloss(df, {"m": ["lo", "hi"]}, [0.1, 0.9])["m"].item()
+    np.testing.assert_allclose(res, (0.9 + 0.45) / 2)

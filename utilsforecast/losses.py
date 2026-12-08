@@ -786,47 +786,54 @@ rmsse.__doc__ = msse.__doc__.replace(  # type: ignore[union-attr]
 )
 
 
-def quantile_loss(
-    df: IntoDataFrameT,
-    models: Dict[str, str],
-    q: float = 0.5,
-    id_col: str = "unique_id",
-    target_col: str = "y",
-    cutoff_col: str = "cutoff",
-) -> IntoDataFrameT:
-    """Quantile Loss (QL)
+class QuantileLoss(Loss):
+    name = "quantile_loss"
+    input_kind = "quantile"
 
-    QL measures the deviation of a quantile forecast.
-    By weighting the absolute deviation in a non symmetric way, the
-    loss pays more attention to under or over estimation.
-    A common value for q is 0.5 for the deviation from the median.
+    def __call__(
+        self,
+        df: IntoDataFrameT,
+        models: Dict[str, str],
+        q: float = 0.5,
+        id_col: str = "unique_id",
+        target_col: str = "y",
+        cutoff_col: str = "cutoff",
+        *,
+        skipna: bool = _DEFAULT,
+    ) -> IntoDataFrameT:
+        """Quantile Loss (QL)
 
-    Args:
-        df (pandas or polars DataFrame): Input dataframe with id, times, actuals and predictions.
-        models (dict from str to str): Mapping from model name to the model predictions for the specified quantile.
-        q (float, optional): Quantile for the predictions' comparison. Defaults to 0.5.
-        id_col (str, optional): Column that identifies each serie. Defaults to 'unique_id'.
-        target_col (str, optional): Column that contains the target. Defaults to 'y'.
-        cutoff_col (str, optional): Column that identifies the cutoff point for each forecast cross-validation fold. Defaults to 'cutoff'.
+        QL measures the deviation of a quantile forecast.
+        By weighting the absolute deviation in a non symmetric way, the
+        loss pays more attention to under or over estimation.
+        A common value for q is 0.5 for the deviation from the median.
 
-    Returns:
-        pandas or polars DataFrame: dataframe with one row per id and one column per model.
-    """
+        Args:
+            df (pandas or polars DataFrame): Input dataframe with id, times, actuals and predictions.
+            models (dict from str to str): Mapping from model name to the model predictions for the specified quantile.
+            q (float, optional): Quantile for the predictions' comparison. Defaults to 0.5.
+            id_col (str, optional): Column that identifies each serie. Defaults to 'unique_id'.
+            target_col (str, optional): Column that contains the target. Defaults to 'y'.
+            cutoff_col (str, optional): Column that identifies the cutoff point for each forecast cross-validation fold. Defaults to 'cutoff'.
 
-    def gen_expr(model):
-        model_name, pred_col = model
-        delta_y = nw.col(target_col) - nw.col(pred_col)
-        return nw.max_horizontal(
-            (q * delta_y).alias("a"), ((q - 1) * delta_y).alias("b")
-        ).alias(model_name)
+        Returns:
+            pandas or polars DataFrame: dataframe with one row per id and one column per model.
+        """
+        return self._call(
+            df,
+            models,
+            id_col=id_col,
+            target_col=target_col,
+            cutoff_col=cutoff_col,
+            skipna=skipna,
+            q=q,
+        )
 
-    return _nw_agg_expr(
-        df=df,
-        models=list(models.items()),
-        id_col=id_col,
-        gen_expr=gen_expr,
-        cutoff_col=cutoff_col,
-    )
+    def _rows(self, y, pred, params):
+        return {"value": _pinball_expr(y, pred, params["q"])}
+
+
+quantile_loss = QuantileLoss()
 
 
 def scaled_quantile_loss(
@@ -904,84 +911,74 @@ def scaled_quantile_loss(
     )
 
 
-def mqloss(
-    df: IntoDataFrameT,
-    models: Dict[str, List[str]],
-    quantiles: np.ndarray,
-    id_col: str = "unique_id",
-    target_col: str = "y",
-    cutoff_col: str = "cutoff",
-) -> IntoDataFrameT:
-    """Multi-Quantile loss (MQL)
+class MQLoss(Loss):
+    name = "mqloss"
+    input_kind = "quantiles"
+    mask_by_component = True
 
-    MQL calculates the average multi-quantile Loss for
-    a given set of quantiles, based on the absolute
-    difference between predicted quantiles and observed values.
+    def __call__(
+        self,
+        df: IntoDataFrameT,
+        models: Dict[str, List[str]],
+        quantiles: np.ndarray,
+        id_col: str = "unique_id",
+        target_col: str = "y",
+        cutoff_col: str = "cutoff",
+        *,
+        skipna: bool = _DEFAULT,
+    ) -> IntoDataFrameT:
+        """Multi-Quantile loss (MQL)
 
-    The limit behavior of MQL allows to measure the accuracy
-    of a full predictive distribution with
-    the continuous ranked probability score (CRPS). This can be achieved
-    through a numerical integration technique, that discretizes the quantiles
-    and treats the CRPS integral with a left Riemann approximation, averaging over
-    uniformly distanced quantiles.
+        MQL calculates the average multi-quantile Loss for
+        a given set of quantiles, based on the absolute
+        difference between predicted quantiles and observed values.
 
-    Args:
-        df (pandas or polars DataFrame): Input dataframe with id, times, actuals and predictions.
-        models (dict from str to list of str): Mapping from model name to the model predictions for each quantile.
-        quantiles (numpy array): Quantiles to compare against.
-        id_col (str, optional): Column that identifies each serie. Defaults to 'unique_id'.
-        target_col (str, optional): Column that contains the target. Defaults to 'y'.
-        cutoff_col (str, optional): Column that identifies the cutoff point for each forecast cross-validation fold. Defaults to 'cutoff'.
+        The limit behavior of MQL allows to measure the accuracy
+        of a full predictive distribution with
+        the continuous ranked probability score (CRPS). This can be achieved
+        through a numerical integration technique, that discretizes the quantiles
+        and treats the CRPS integral with a left Riemann approximation, averaging over
+        uniformly distanced quantiles.
 
-    Returns:
-        pandas or polars DataFrame: dataframe with one row per id and one column per model.
+        Args:
+            df (pandas or polars DataFrame): Input dataframe with id, times, actuals and predictions.
+            models (dict from str to list of str): Mapping from model name to the model predictions for each quantile.
+            quantiles (numpy array): Quantiles to compare against.
+            id_col (str, optional): Column that identifies each serie. Defaults to 'unique_id'.
+            target_col (str, optional): Column that contains the target. Defaults to 'y'.
+            cutoff_col (str, optional): Column that identifies the cutoff point for each forecast cross-validation fold. Defaults to 'cutoff'.
 
-    References:
-        [1] https://www.jstor.org/stable/2629907
-    """
+        Returns:
+            pandas or polars DataFrame: dataframe with one row per id and one column per model.
 
-    group_cols = _get_group_cols(df=df, id_col=id_col, cutoff_col=cutoff_col)
+        References:
+            [1] https://www.jstor.org/stable/2629907
+        """
+        return self._call(
+            df,
+            models,
+            id_col=id_col,
+            target_col=target_col,
+            cutoff_col=cutoff_col,
+            skipna=skipna,
+            quantiles=quantiles,
+        )
 
-    # Not the most efficient implementation
-    # Sort quantiles and reorder forecasts to match
-    # This ensures correct pairing regardless of input order
-    sorted_indices = np.argsort(quantiles)
-    sorted_quantiles = quantiles[sorted_indices]
-
-    # Reorder forecast columns according to sorted quantile indices
-    sorted_models = {
-        model: [forecasts[i] for i in sorted_indices]
-        for model, forecasts in models.items()
-    }
-
-    # Map each sorted quantile to its corresponding forecast column
-    quantile_preds = {}
-    for q, idx in zip(sorted_quantiles, range(len(sorted_quantiles))):
-        quantile_preds[q] = {
-            model: forecasts[idx] for model, forecasts in sorted_models.items()
+    def _rows(self, y, pred, params):
+        # one component per quantile, each averaged over its own valid rows
+        quantiles = np.asarray(params["quantiles"])
+        return {
+            f"q{i}": _pinball_expr(y, p, q)
+            for i, (p, q) in enumerate(zip(pred, quantiles))
         }
 
-    res = nw.concat(
-        [
-            nw.from_native(
-                quantile_loss(
-                    df,
-                    models=quantile_preds[q],
-                    q=q,
-                    id_col=id_col,
-                    target_col=target_col,
-                    cutoff_col=cutoff_col,
-                )
-            )
-            for q in sorted_quantiles
-        ]
-    )
-    res = res.group_by(group_cols).agg(
-        [nw.col(col).mean().alias(col) for col in res.columns if col not in group_cols]
-    )
-    res = res.to_native()
+    def _finalize(self, g, params):
+        return nw.mean_horizontal(
+            *(g[f"q{i}"] for i in range(len(params["quantiles"])))
+        )
 
-    return res
+
+mqloss = MQLoss()
 
 
 def scaled_mqloss(
@@ -1064,145 +1061,173 @@ def scaled_mqloss(
     )
 
 
-def coverage(
-    df: IntoDataFrameT,
-    models: List[str],
-    level: int,
-    id_col: str = "unique_id",
-    target_col: str = "y",
-    cutoff_col: str = "cutoff",
-) -> IntoDataFrameT:
-    """Coverage of y with y_hat_lo and y_hat_hi.
+class Coverage(Loss):
+    name = "coverage"
+    input_kind = "interval"
 
-    Args:
-        df (pandas or polars DataFrame): Input dataframe with id, times, actuals and predictions.
-        models (list of str): Columns that identify the models predictions.
-        level (int): Confidence level used for intervals.
-        id_col (str, optional): Column that identifies each serie. Defaults to 'unique_id'.
-        target_col (str, optional): Column that contains the target. Defaults to 'y'.
-        cutoff_col (str, optional): Column that identifies the cutoff point for each forecast cross-validation fold. Defaults to 'cutoff'.
+    def __call__(
+        self,
+        df: IntoDataFrameT,
+        models: List[str],
+        level: int,
+        id_col: str = "unique_id",
+        target_col: str = "y",
+        cutoff_col: str = "cutoff",
+        *,
+        skipna: bool = _DEFAULT,
+    ) -> IntoDataFrameT:
+        """Coverage of y with y_hat_lo and y_hat_hi.
 
-    Returns:
-        pandas or polars DataFrame: dataframe with one row per id and one column per model.
+        Args:
+            df (pandas or polars DataFrame): Input dataframe with id, times, actuals and predictions.
+            models (list of str): Columns that identify the models predictions.
+            level (int): Confidence level used for intervals.
+            id_col (str, optional): Column that identifies each serie. Defaults to 'unique_id'.
+            target_col (str, optional): Column that contains the target. Defaults to 'y'.
+            cutoff_col (str, optional): Column that identifies the cutoff point for each forecast cross-validation fold. Defaults to 'cutoff'.
 
-    References:
-        [1] https://www.jstor.org/stable/2629907
-    """
+        Returns:
+            pandas or polars DataFrame: dataframe with one row per id and one column per model.
 
-    def gen_expr(model):
-        return (
-            nw.col(target_col)
-            .is_between(nw.col(f"{model}-lo-{level}"), nw.col(f"{model}-hi-{level}"))
-            .alias(model)
+        References:
+            [1] https://www.jstor.org/stable/2629907
+        """
+        return self._call(
+            df,
+            models,
+            id_col=id_col,
+            target_col=target_col,
+            cutoff_col=cutoff_col,
+            skipna=skipna,
+            level=level,
         )
 
-    return _nw_agg_expr(
-        df=df,
-        models=models,
-        id_col=id_col,
-        gen_expr=gen_expr,
-        cutoff_col=cutoff_col,
-    )
+    def _rows(self, y, pred, params):  # noqa: ARG002
+        lo, hi = pred
+        return {"value": y.is_between(lo, hi).cast(nw.Float64)}
 
 
-def winkler_score(
-    df: IntoDataFrameT,
-    models: List[str],
-    level: int,
-    id_col: str = "unique_id",
-    target_col: str = "y",
-    cutoff_col: str = "cutoff",
-) -> IntoDataFrameT:
-    """Winkler Score
+coverage = Coverage()
 
-    The Winkler score evaluates a prediction interval by rewarding narrow
-    intervals and penalizing observations that fall outside them. For a
-    100(1-alpha)% prediction interval [lo, hi] and an observation y, with
-    alpha = 1 - level/100, it is defined as:
 
-    - The interval width (hi - lo), if the observation lies within the interval
-      (between lo and hi, inclusive).
-    - (hi - lo) + (2/alpha)(lo - y), if the observation lies below the interval.
-    - (hi - lo) + (2/alpha)(y - hi), if the observation lies above the interval.
+class WinklerScore(Loss):
+    name = "winkler_score"
+    input_kind = "interval"
 
-    Lower scores are better. Intervals that are both narrow and well calibrated
-    are rewarded, while observations outside the interval incur on a penalty.
+    def __call__(
+        self,
+        df: IntoDataFrameT,
+        models: List[str],
+        level: int,
+        id_col: str = "unique_id",
+        target_col: str = "y",
+        cutoff_col: str = "cutoff",
+        *,
+        skipna: bool = _DEFAULT,
+    ) -> IntoDataFrameT:
+        """Winkler Score
 
-    Args:
-        df (pandas or polars DataFrame): Input dataframe with id, times, actuals and predictions.
-        models (list of str): Columns that identify the models predictions.
-        level (int): Confidence level used for intervals. Must satisfy 0 < level < 100.
-        id_col (str, optional): Column that identifies each serie. Defaults to 'unique_id'.
-        target_col (str, optional): Column that contains the target. Defaults to 'y'.
-        cutoff_col (str, optional): Column that identifies the cutoff point for each forecast cross-validation fold. Defaults to 'cutoff'.
+        The Winkler score evaluates a prediction interval by rewarding narrow
+        intervals and penalizing observations that fall outside them. For a
+        100(1-alpha)% prediction interval [lo, hi] and an observation y, with
+        alpha = 1 - level/100, it is defined as:
 
-    Returns:
-        pandas or polars DataFrame: dataframe with one row per id and one column per model.
+        - The interval width (hi - lo), if the observation lies within the interval
+          (between lo and hi, inclusive).
+        - (hi - lo) + (2/alpha)(lo - y), if the observation lies below the interval.
+        - (hi - lo) + (2/alpha)(y - hi), if the observation lies above the interval.
 
-    References:
-        [1] https://otexts.com/fpppy/05-toolbox.html#winkler-score
-        [2] Winkler, R. L. (1972). A decision-theoretic approach to interval estimation.
-    """
-    if level <= 0 or level >= 100:
-        raise ValueError(f"`level` must satisfy 0 < level < 100, but got {level}.")
-    alpha = (100 - level) / 100
+        Lower scores are better. Intervals that are both narrow and well calibrated
+        are rewarded, while observations outside the interval incur on a penalty.
 
-    def gen_expr(model):
-        lo = nw.col(f"{model}-lo-{level}")
-        hi = nw.col(f"{model}-hi-{level}")
-        y = nw.col(target_col)
-        width = hi - lo
+        Args:
+            df (pandas or polars DataFrame): Input dataframe with id, times, actuals and predictions.
+            models (list of str): Columns that identify the models predictions.
+            level (int): Confidence level used for intervals. Must satisfy 0 < level < 100.
+            id_col (str, optional): Column that identifies each serie. Defaults to 'unique_id'.
+            target_col (str, optional): Column that contains the target. Defaults to 'y'.
+            cutoff_col (str, optional): Column that identifies the cutoff point for each forecast cross-validation fold. Defaults to 'cutoff'.
+
+        Returns:
+            pandas or polars DataFrame: dataframe with one row per id and one column per model.
+
+        References:
+            [1] https://otexts.com/fpppy/05-toolbox.html#winkler-score
+            [2] Winkler, R. L. (1972). A decision-theoretic approach to interval estimation.
+        """
+        return self._call(
+            df,
+            models,
+            id_col=id_col,
+            target_col=target_col,
+            cutoff_col=cutoff_col,
+            skipna=skipna,
+            level=level,
+        )
+
+    def _validate(self, df, cols, ctx, params):  # noqa: ARG002
+        level = params["level"]
+        if level <= 0 or level >= 100:
+            raise ValueError(f"`level` must satisfy 0 < level < 100, but got {level}.")
+
+    def _rows(self, y, pred, params):
+        lo, hi = pred
+        alpha = (100 - params["level"]) / 100
         penalty = (
             nw.when(y < lo)
             .then((2 / alpha) * (lo - y))
             .otherwise(nw.when(y > hi).then((2 / alpha) * (y - hi)).otherwise(0.0))
         )
-        return (width + penalty).alias(model)
-
-    return _nw_agg_expr(
-        df=df,
-        models=models,
-        id_col=id_col,
-        gen_expr=gen_expr,
-        cutoff_col=cutoff_col,
-    )
+        return {"value": hi - lo + penalty}
 
 
-def calibration(
-    df: IntoDataFrameT,
-    models: Dict[str, str],
-    id_col: str = "unique_id",
-    target_col: str = "y",
-    cutoff_col: str = "cutoff",
-) -> IntoDataFrameT:
-    """
-    Fraction of y that is lower than the model's predictions.
+winkler_score = WinklerScore()
 
-    Args:
-        df (pandas or polars DataFrame): Input dataframe with id, times, actuals and predictions.
-        models (dict from str to str): Mapping from model name to the model predictions.
-        id_col (str, optional): Column that identifies each serie. Defaults to 'unique_id'.
-        target_col (str, optional): Column that contains the target. Defaults to 'y'.
-        cutoff_col (str, optional): Column that identifies the cutoff point for each forecast cross-validation fold. Defaults to 'cutoff'.
 
-    Returns:
-        pandas or polars DataFrame: dataframe with one row per id and one column per model.
+class Calibration(Loss):
+    name = "calibration"
+    input_kind = "quantile"
 
-    References:
-        [1] https://www.jstor.org/stable/2629907
-    """
+    def __call__(
+        self,
+        df: IntoDataFrameT,
+        models: Dict[str, str],
+        id_col: str = "unique_id",
+        target_col: str = "y",
+        cutoff_col: str = "cutoff",
+        *,
+        skipna: bool = _DEFAULT,
+    ) -> IntoDataFrameT:
+        """
+        Fraction of y that is lower than the model's predictions.
 
-    def gen_expr(model):
-        model_name, q_preds = model
-        return (nw.col(target_col) <= nw.col(q_preds)).alias(model_name)
+        Args:
+            df (pandas or polars DataFrame): Input dataframe with id, times, actuals and predictions.
+            models (dict from str to str): Mapping from model name to the model predictions.
+            id_col (str, optional): Column that identifies each serie. Defaults to 'unique_id'.
+            target_col (str, optional): Column that contains the target. Defaults to 'y'.
+            cutoff_col (str, optional): Column that identifies the cutoff point for each forecast cross-validation fold. Defaults to 'cutoff'.
 
-    return _nw_agg_expr(
-        df=df,
-        models=list(models.items()),
-        id_col=id_col,
-        gen_expr=gen_expr,
-        cutoff_col=cutoff_col,
-    )
+        Returns:
+            pandas or polars DataFrame: dataframe with one row per id and one column per model.
+
+        References:
+            [1] https://www.jstor.org/stable/2629907
+        """
+        return self._call(
+            df,
+            models,
+            id_col=id_col,
+            target_col=target_col,
+            cutoff_col=cutoff_col,
+            skipna=skipna,
+        )
+
+    def _rows(self, y, pred, params):  # noqa: ARG002
+        return {"value": (y <= pred).cast(nw.Float64)}
+
+
+calibration = Calibration()
 
 
 def scaled_crps(
