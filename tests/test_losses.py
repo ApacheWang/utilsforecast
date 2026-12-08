@@ -1150,6 +1150,14 @@ def test_sum_ratio_root_loss_is_instance(name):
     assert loss.__name__ == name
 
 
+@pytest.mark.parametrize("name", SUM_RATIO_ROOT_LOSSES)
+def test_sum_ratio_root_docstring_has_shared_args(name):
+    # the old functions were all wrapped by _base_docstring
+    doc = getattr(ufl, name).__call__.__doc__
+    assert "Args:" in doc
+    assert "Returns:" in doc
+
+
 @pytest.mark.parametrize("engine", ["pandas", "polars"])
 @pytest.mark.parametrize("loss", [ufl.cfe, ufl.pis])
 def test_cfe_all_missing_is_null(engine, loss):
@@ -1162,7 +1170,10 @@ def test_cfe_all_missing_is_null(engine, loss):
 
         df = pl.from_pandas(df)
     res = nw.from_native(loss(df, ["model"]))["model"].to_list()
-    assert res[0] is None or np.isnan(res[0])
+    if engine == "polars":
+        assert res[0] is None
+    else:
+        assert np.isnan(res[0])
     assert abs(res[1]) == 1.0
 
 

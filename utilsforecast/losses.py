@@ -600,12 +600,12 @@ def rmae(
     )
 
 
-@_base_docstring
 class ND(Loss):
     name = "nd"
     agg = "sum"
     ratio = True
 
+    @_base_docstring
     def __call__(
         self,
         df: IntoDataFrameT,
@@ -670,8 +670,7 @@ class WAPE(ND):
 
         WAPE is mathematically identical to the Normalized Deviation (`nd`); it is
         also known as wMAPE or the MAD/Mean ratio. It is exposed under the WAPE
-        name -- the most common name for this metric in business forecasting -- and
-        delegates to `nd`."""
+        name, the most common name for this metric in business forecasting."""
         return self._call(
             df,
             models,
