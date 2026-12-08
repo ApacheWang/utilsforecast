@@ -1105,6 +1105,32 @@ def test_volatility_requires_cutoff_column():
         ufl.forecast_percentage_change(df, ["model"])
 
 
+@pytest.mark.parametrize("engine", ["pandas", "polars"])
+def test_fpc_zero_division_default_null(engine):
+    # cutoff 1 revises d2 from 0 to 0 (0/0) and d3 from 0 to 10 (200)
+    df = volatility_df(engine, [[5.0, 0.0, 0.0], [0.0, 10.0, 0.0]], h=3)
+    default = revised(ufl.forecast_percentage_change(df, ["model"]), engine)
+    assert default.item() == pytest.approx(200.0)
+    filled = ufl.forecast_percentage_change(df, ["model"], zero_division=0.0)
+    assert revised(filled, engine).item() == pytest.approx(100.0)
+    strict = ufl.forecast_percentage_change(df, ["model"], skipna=False)
+    assert revised(strict, engine).isna().all()
+
+
+def test_volatility_warning_points_at_caller():
+    from utilsforecast.evaluation import evaluate
+
+    df = volatility_df("pandas", [[10.0, 10.0]] * 4, h=2, y=10.0)
+    df = df[df["cutoff"] != 2]
+    with pytest.warns(UserWarning, match="not evenly spaced") as record:
+        ufl.forecast_percentage_change(df, ["model"])
+        ufl.excess_volatility(df, {"model": ["model"]}, quantiles=np.array([0.5]))
+        evaluate(df, [ufl.forecast_percentage_change])
+    uneven = [w for w in record if "not evenly spaced" in str(w.message)]
+    assert len(uneven) == 3
+    assert {w.filename for w in uneven} == {__file__}
+
+
 POINT_MEAN_LOSSES = ["mae", "mse", "bias", "mape", "smape", "linex", "tweedie_deviance"]
 
 

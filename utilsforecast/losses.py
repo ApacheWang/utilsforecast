@@ -1534,7 +1534,7 @@ def _warn_uneven_cutoffs(
             f"{uneven[:3]}), so some revisions span more than one step. Each forecast "
             "is compared with the next available cutoff on the dates both forecast.",
             UserWarning,
-            stacklevel=4,
+            stacklevel=7,
         )
 
 
@@ -1559,160 +1559,173 @@ def _pinball_expr(target: nw.Expr, pred: nw.Expr, q: float) -> nw.Expr:
     return nw.max_horizontal((q * error).alias("a"), ((q - 1) * error).alias("b"))
 
 
-def excess_volatility(
-    df: IntoDataFrameT,
-    models: Dict[str, List[str]],
-    quantiles: np.ndarray,
-    id_col: str = "unique_id",
-    time_col: str = "ds",
-    target_col: str = "y",
-    cutoff_col: str = "cutoff",
-) -> IntoDataFrameT:
-    """Scaled Excess Volatility (sEV)
+class ExcessVolatility(Loss):
+    name = "excess_volatility"
+    input_kind = "quantiles"
+    revision = True
+    agg = "sum"
 
-    Measures harmful forecast volatility across consecutive cutoffs. When forecast
-    windows overlap, the same target date is forecasted from several cutoffs. Each
-    revision is charged for how far it moves the forecast (revision cost) and credited
-    for the accuracy it buys, so only revisions that move away from the truth, or
-    overshoot it, are penalized.
+    def __call__(
+        self,
+        df: IntoDataFrameT,
+        models: Dict[str, List[str]],
+        quantiles: np.ndarray,
+        id_col: str = "unique_id",
+        time_col: str = "ds",
+        target_col: str = "y",
+        cutoff_col: str = "cutoff",
+        *,
+        skipna: bool = _DEFAULT,
+    ) -> IntoDataFrameT:
+        """Scaled Excess Volatility (sEV)
 
-    For a forecast $\\hat{y}_1$ and its revision $\\hat{y}_2$ from the next cutoff:
-    $EV = QL(\\hat{y}_2, \\hat{y}_1) - (QL(y, \\hat{y}_1) - QL(y, \\hat{y}_2))$,
-    averaged over `quantiles`. Values above 0 mean the revisions cost more than the
-    accuracy they bought.
+        Measures harmful forecast volatility across consecutive cutoffs. When forecast
+        windows overlap, the same target date is forecasted from several cutoffs. Each
+        revision is charged for how far it moves the forecast (revision cost) and credited
+        for the accuracy it buys, so only revisions that move away from the truth, or
+        overshoot it, are penalized.
 
-    Each row sums the EV of the revisions made at one cutoff and divides it by a
-    per-serie scale, $\\sum |y|$ over the serie's pairs over its number of scored
-    cutoffs, so a serie's rows average to its sEV, $\\sum EV / \\sum |y|$. The scale
-    uses $|y|$ from all of the serie's scored cutoffs, later ones included, so a single
-    row is not a standalone score. A serie whose $\\sum |y|$ is 0 is null. Averaging
-    across series weights them equally, unlike the pooled sEV of [1]. A missing
-    cutoff is skipped, comparing with the next one on the same dates, with a warning.
+        For a forecast $\\hat{y}_1$ and its revision $\\hat{y}_2$ from the next cutoff:
+        $EV = QL(\\hat{y}_2, \\hat{y}_1) - (QL(y, \\hat{y}_1) - QL(y, \\hat{y}_2))$,
+        averaged over `quantiles`. Values above 0 mean the revisions cost more than the
+        accuracy they bought.
 
-    Args:
-        df (pandas or polars DataFrame): Cross-validation output with id, times, cutoffs, actuals and predictions.
-        models (dict from str to list of str): Mapping from model name to the model predictions for each quantile.
-        quantiles (numpy array): Quantiles to compare against.
-        id_col (str, optional): Column that identifies each serie. Defaults to 'unique_id'.
-        time_col (str, optional): Column that identifies each timestep. Defaults to 'ds'.
-        target_col (str, optional): Column that contains the target. Defaults to 'y'.
-        cutoff_col (str, optional): Column that identifies the cutoff point for each forecast cross-validation fold. Defaults to 'cutoff'.
+        Each row sums the EV of the revisions made at one cutoff and divides it by a
+        per-serie scale, $\\sum |y|$ over the serie's pairs over its number of scored
+        cutoffs, so a serie's rows average to its sEV, $\\sum EV / \\sum |y|$. The scale
+        uses $|y|$ from all of the serie's scored cutoffs, later ones included, so a single
+        row is not a standalone score. A serie whose $\\sum |y|$ is 0 is null. Averaging
+        across series weights them equally, unlike the pooled sEV of [1]. A missing
+        cutoff is skipped, comparing with the next one on the same dates, with a warning.
 
-    Returns:
-        pandas or polars DataFrame: dataframe with one row per id and cutoff and one column per model.
-            A row scores the revisions made at that cutoff, so the first cutoff of each serie is null.
+        Args:
+            df (pandas or polars DataFrame): Cross-validation output with id, times, cutoffs, actuals and predictions.
+            models (dict from str to list of str): Mapping from model name to the model predictions for each quantile.
+            quantiles (numpy array): Quantiles to compare against.
+            id_col (str, optional): Column that identifies each serie. Defaults to 'unique_id'.
+            time_col (str, optional): Column that identifies each timestep. Defaults to 'ds'.
+            target_col (str, optional): Column that contains the target. Defaults to 'y'.
+            cutoff_col (str, optional): Column that identifies the cutoff point for each forecast cross-validation fold. Defaults to 'cutoff'.
 
-    References:
-        [1] https://openreview.net/forum?id=dXdycy7WCX
-    """
-    quantiles = np.asarray(quantiles)
-    cols = [c for forecasts in models.values() for c in forecasts]
-    pairs, cutoffs = _consecutive_forecast_pairs(
-        df=df,
-        models=cols,
-        id_col=id_col,
-        time_col=time_col,
-        target_col=target_col,
-        cutoff_col=cutoff_col,
-    )
-    y = nw.col(target_col)
-    exprs = []
-    for model, forecasts in models.items():
-        ev = sum(
-            _pinball_expr(nw.col(f"{c}_update"), nw.col(c), q)
-            - _pinball_expr(y, nw.col(c), q)
-            + _pinball_expr(y, nw.col(f"{c}_update"), q)
-            for c, q in zip(forecasts, quantiles)
-        ) / len(quantiles)
-        # only score and scale by the dates where this model's pair is complete
-        valid = _valid(ev)
-        exprs.append(nw.when(valid).then(ev).alias(model))
-        exprs.append(nw.when(valid).then(y.abs()).alias(f"_{model}_norm"))
-        exprs.append(nw.when(valid).then(1).alias(f"_{model}_pairs"))
-    res = (
-        pairs.select(cutoff_col, id_col, *exprs)
-        .group_by(cutoff_col, id_col)
-        .agg(nw.all().sum())
-    )
+        Returns:
+            pandas or polars DataFrame: dataframe with one row per id and cutoff and one column per model.
+                A row scores the revisions made at that cutoff, so the first cutoff of each serie is null.
 
-    def scaled(model):
-        # sum of |y| over the serie's pairs, split evenly across its scored cutoffs
-        scored = nw.col(f"_{model}_pairs") > 0
-        n_scored = scored.cast(nw.Int64).sum().over(id_col)
-        scale = nw.col(f"_{model}_norm").sum().over(id_col) / n_scored
-        # a serie with no |y| to scale by has no defined sEV
-        return nw.when(scored & (scale > 0)).then(nw.col(model) / scale).alias(model)
-
-    res = res.select(cutoff_col, id_col, *[scaled(m) for m in models.keys()])
-    return _with_all_cutoffs(res, cutoffs, id_col, cutoff_col)
-
-
-def forecast_percentage_change(
-    df: IntoDataFrameT,
-    models: List[str],
-    id_col: str = "unique_id",
-    time_col: str = "ds",
-    target_col: str = "y",
-    cutoff_col: str = "cutoff",
-) -> IntoDataFrameT:
-    """Symmetric Forecast Percentage Change (sFPC)
-
-    Measures the relative change of the forecasts across consecutive cutoffs. When
-    forecast windows overlap, the same target date is forecasted from several
-    cutoffs. For a forecast $\\hat{y}_1$ and its revision $\\hat{y}_2$ from the next
-    cutoff, sFPC averages $200 |\\hat{y}_2 - \\hat{y}_1| / (|\\hat{y}_1| + |\\hat{y}_2|)$
-    over the pairs revised at each cutoff. Unlike `excess_volatility`, every revision
-    is penalized, even the ones that improve accuracy, so the two are best read
-    together. A missing cutoff is skipped, comparing with the next one on the same
-    dates, with a warning.
-
-    Each row is the mean over that cutoff's valid pairs, so averaging a serie's rows
-    matches the paper's per-serie sFPC only when every cutoff has the same number of
-    valid pairs, not when NaNs or missing cutoffs drop some.
-
-    To evaluate a probabilistic forecast pass the median column, since the outer
-    quantiles are expected to shift inward as the uncertainty shrinks.
-
-    Args:
-        df (pandas or polars DataFrame): Cross-validation output with id, times, cutoffs, actuals and predictions.
-        models (list of str): Columns that identify the models predictions.
-        id_col (str, optional): Column that identifies each serie. Defaults to 'unique_id'.
-        time_col (str, optional): Column that identifies each timestep. Defaults to 'ds'.
-        target_col (str, optional): Column that contains the target. Defaults to 'y'.
-        cutoff_col (str, optional): Column that identifies the cutoff point for each forecast cross-validation fold. Defaults to 'cutoff'.
-
-    Returns:
-        pandas or polars DataFrame: dataframe with one row per id and cutoff and one column per model.
-            A row scores the revisions made at that cutoff, so the first cutoff of each serie is null.
-
-    References:
-        [1] https://openreview.net/forum?id=dXdycy7WCX
-    """
-    pairs, cutoffs = _consecutive_forecast_pairs(
-        df=df,
-        models=models,
-        id_col=id_col,
-        time_col=time_col,
-        target_col=target_col,
-        cutoff_col=cutoff_col,
-    )
-
-    def gen_expr(model):
-        before = nw.col(model)
-        update = nw.col(f"{model}_update")
-        denominator = update.abs() + before.abs()
-        change = (
-            nw.when(denominator == 0)
-            .then(0.0)
-            .otherwise(200 * (update - before).abs() / denominator)
+        References:
+            [1] https://openreview.net/forum?id=dXdycy7WCX
+        """
+        return self._call(
+            df,
+            models,
+            id_col=id_col,
+            target_col=target_col,
+            cutoff_col=cutoff_col,
+            time_col=time_col,
+            skipna=skipna,
+            quantiles=quantiles,
         )
-        return nw.when(_valid(change)).then(change).alias(model)
 
-    res = _nw_agg_expr(
-        df=pairs,
-        models=models,
-        id_col=id_col,
-        gen_expr=gen_expr,
-        cutoff_col=cutoff_col,
-    )
-    return _with_all_cutoffs(nw.from_native(res), cutoffs, id_col, cutoff_col)
+    def _prepare(self, df, models, ctx, params):  # noqa: ARG002
+        cols = list(dict.fromkeys(c for fcsts in models.values() for c in fcsts))
+        pairs, _ = _consecutive_forecast_pairs(
+            df, cols, ctx.id_col, ctx.time_col, ctx.target_col, ctx.cutoff_col
+        )
+        return pairs
+
+    def _rows(self, y, pred, params):
+        quantiles = np.asarray(params["quantiles"])
+        before, update = pred
+        ev = sum(
+            _pinball_expr(u, b, q) - _pinball_expr(y, b, q) + _pinball_expr(y, u, q)
+            for b, u, q in zip(before, update, quantiles)
+        ) / len(quantiles)
+        return {"ev": ev, "abs_y": y.abs()}
+
+    def _finalize(self, g, params):  # noqa: ARG002
+        # sum of |y| over the serie's pairs, split evenly across its scored cutoffs
+        id_col = g.ctx.id_col
+        n_scored = (g.n_valid > 0).cast(nw.Int64).sum().over(id_col)
+        scale = g["abs_y"].sum().over(id_col) / n_scored
+        # a serie with no |y| to scale by has no defined sEV
+        return safe_div(g["ev"], scale, None)
+
+
+excess_volatility = ExcessVolatility()
+
+
+class ForecastPercentageChange(Loss):
+    name = "forecast_percentage_change"
+    revision = True
+    uses_target = False
+    ratio = True
+
+    def __call__(
+        self,
+        df: IntoDataFrameT,
+        models: List[str],
+        id_col: str = "unique_id",
+        time_col: str = "ds",
+        target_col: str = "y",
+        cutoff_col: str = "cutoff",
+        *,
+        skipna: bool = _DEFAULT,
+        zero_division: Optional[float] = _DEFAULT,
+    ) -> IntoDataFrameT:
+        """Symmetric Forecast Percentage Change (sFPC)
+
+        Measures the relative change of the forecasts across consecutive cutoffs. When
+        forecast windows overlap, the same target date is forecasted from several
+        cutoffs. For a forecast $\\hat{y}_1$ and its revision $\\hat{y}_2$ from the next
+        cutoff, sFPC averages $200 |\\hat{y}_2 - \\hat{y}_1| / (|\\hat{y}_1| + |\\hat{y}_2|)$
+        over the pairs revised at each cutoff. Unlike `excess_volatility`, every revision
+        is penalized, even the ones that improve accuracy, so the two are best read
+        together. A missing cutoff is skipped, comparing with the next one on the same
+        dates, with a warning.
+
+        Each row is the mean over that cutoff's valid pairs, so averaging a serie's rows
+        matches the paper's per-serie sFPC only when every cutoff has the same number of
+        valid pairs, not when NaNs or missing cutoffs drop some.
+
+        To evaluate a probabilistic forecast pass the median column, since the outer
+        quantiles are expected to shift inward as the uncertainty shrinks.
+
+        Args:
+            df (pandas or polars DataFrame): Cross-validation output with id, times, cutoffs, actuals and predictions.
+            models (list of str): Columns that identify the models predictions.
+            id_col (str, optional): Column that identifies each serie. Defaults to 'unique_id'.
+            time_col (str, optional): Column that identifies each timestep. Defaults to 'ds'.
+            target_col (str, optional): Column that contains the target. Defaults to 'y'.
+            cutoff_col (str, optional): Column that identifies the cutoff point for each forecast cross-validation fold. Defaults to 'cutoff'.
+
+        Returns:
+            pandas or polars DataFrame: dataframe with one row per id and cutoff and one column per model.
+                A row scores the revisions made at that cutoff, so the first cutoff of each serie is null.
+
+        References:
+            [1] https://openreview.net/forum?id=dXdycy7WCX
+        """
+        return self._call(
+            df,
+            models,
+            id_col=id_col,
+            target_col=target_col,
+            cutoff_col=cutoff_col,
+            time_col=time_col,
+            skipna=skipna,
+            zero_division=zero_division,
+        )
+
+    def _prepare(self, df, models, ctx, params):  # noqa: ARG002
+        pairs, _ = _consecutive_forecast_pairs(
+            df, models, ctx.id_col, ctx.time_col, ctx.target_col, ctx.cutoff_col
+        )
+        return pairs
+
+    def _rows(self, y, pred, params):  # noqa: ARG002
+        before, update = pred
+        den = update.abs() + before.abs()
+        change = 200 * (update - before).abs()
+        return {"value": safe_div(change, den, params["zero_division"])}
+
+
+forecast_percentage_change = ForecastPercentageChange()

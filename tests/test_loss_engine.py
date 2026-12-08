@@ -491,7 +491,9 @@ def _cv_frame(engine, drop_cutoff=None):
 def test_revision_matches_forecast_percentage_change(engine):
     df = _cv_frame(engine)
     res = _Fpc()(df, MODELS, zero_division=0.0)
-    _assert_eq(engine, res, ufl.forecast_percentage_change(df, MODELS))
+    _assert_eq(
+        engine, res, ufl.forecast_percentage_change(df, MODELS, zero_division=0.0)
+    )
     first = _to_pd(res).query("cutoff == 0")
     assert first[MODELS].isna().all().all()
 
@@ -502,7 +504,7 @@ def test_revision_keeps_uneven_cutoff_warning(engine):
     with pytest.warns(UserWarning, match="not evenly spaced"):
         res = _Fpc()(df, MODELS, zero_division=0.0)
     with pytest.warns(UserWarning, match="not evenly spaced"):
-        exp = ufl.forecast_percentage_change(df, MODELS)
+        exp = ufl.forecast_percentage_change(df, MODELS, zero_division=0.0)
     _assert_eq(engine, res, exp)
 
 
