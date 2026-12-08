@@ -95,7 +95,8 @@ class Loss(ABC):
             from `input_kind` (a `(before, update)` pair when `revision`); the
             resolved `zero_division` is in `params["zero_division"]`.
         `_finalize(g, params)`: combine aggregated components (`g["num"]`,
-            `g.scale`); the default is `g["value"]`. Read `zero_division` from
+            `g.scale`); the default is `g["value"]`, divided by `g.scale`
+            when `scale` is set. Read `zero_division` from
             `g.ctx.zero_division` and divide with `safe_div`.
 
     `skipna` (bool, default True) and `zero_division` (float or None, default
@@ -147,6 +148,8 @@ class Loss(ABC):
 
     def _finalize(self, g: Agg, params: Mapping[str, Any]) -> nw.Expr:  # noqa: ARG002
         """The loss value of a group, from its aggregated components."""
+        if self.scale is not None:
+            return safe_div(g["value"], g.scale, g.ctx.zero_division)
         return g["value"]
 
     # -- construction and entry points -----------------------------------------

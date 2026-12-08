@@ -1409,3 +1409,12 @@ def test_spis_all_missing_is_null(engine):
     res = nw.from_native(ufl.spis(df, ["m"], train))["m"].to_list()
     assert res[0] is None or np.isnan(res[0])
     np.testing.assert_allclose(res[1], 3 / 3.5)
+
+
+@pytest.mark.parametrize("engine", ["pandas", "polars"])
+@pytest.mark.parametrize("loss", [ufl.msse, ufl.rmsse])
+def test_zero_scale_fill_is_used_as_is(engine, loss):
+    # spec 6.5: a float zero_division is the result, rmsse does not sqrt it
+    df, train = _scaled_frames(engine, [3.0] * 8)
+    res = loss(df, ["m"], 1, train, zero_division=4.0)
+    assert nw.from_native(res)["m"].to_list() == [4.0, 4.0]

@@ -347,8 +347,10 @@ class PIS(Loss):
 pis = PIS()
 
 
-class SPIS(PIS):
+class SPIS(Loss):
     name = "spis"
+    agg = "sum"
+    _rows = PIS._rows
     needs_train = True
     ratio = True
     scale = InSampleMean()
@@ -394,9 +396,6 @@ class SPIS(PIS):
             skipna=skipna,
             zero_division=zero_division,
         )
-
-    def _finalize(self, g, params):  # noqa: ARG002
-        return safe_div(g["value"], g.scale, g.ctx.zero_division)
 
 
 spis = SPIS()
@@ -491,8 +490,9 @@ class SMAPE(Loss):
 smape = SMAPE()
 
 
-class MASE(MAE):
+class MASE(Loss):
     name = "mase"
+    _rows = MAE._rows
     needs_train = True
     ratio = True
     scale = SeasonalNaive(mae)
@@ -549,15 +549,13 @@ class MASE(MAE):
             seasonality=seasonality,
         )
 
-    def _finalize(self, g, params):  # noqa: ARG002
-        return safe_div(g["value"], g.scale, g.ctx.zero_division)
-
 
 mase = MASE()
 
 
-class RMAE(MAE):
+class RMAE(Loss):
     name = "rmae"
+    _rows = MAE._rows
     ratio = True
     scale = Baseline(mae)
 
@@ -606,9 +604,6 @@ class RMAE(MAE):
         nan = baseline.dtype.is_float() and baseline.is_nan().any()
         if baseline.is_null().any() or nan:
             raise ValueError(f"baseline model ({params['baseline']}) contains NaNs.")
-
-    def _finalize(self, g, params):  # noqa: ARG002
-        return safe_div(g["value"], g.scale, g.ctx.zero_division)
 
 
 rmae = RMAE()
@@ -699,8 +694,9 @@ class WAPE(ND):
 wape = WAPE()
 
 
-class MSSE(MSE):
+class MSSE(Loss):
     name = "msse"
+    _rows = MSE._rows
     needs_train = True
     ratio = True
     scale = SeasonalNaive(mse)
@@ -754,9 +750,6 @@ class MSSE(MSE):
             zero_division=zero_division,
             seasonality=seasonality,
         )
-
-    def _finalize(self, g, params):  # noqa: ARG002
-        return safe_div(g["value"], g.scale, g.ctx.zero_division)
 
 
 msse = MSSE()
@@ -815,8 +808,9 @@ class RMSSE(MSSE):
             seasonality=seasonality,
         )
 
-    def _finalize(self, g, params):
-        return super()._finalize(g, params).sqrt()
+    def _finalize(self, g, params):  # noqa: ARG002
+        # sqrt the ratio, not the zero_division fill: that is used as-is
+        return safe_div(g["value"].sqrt(), g.scale.sqrt(), g.ctx.zero_division)
 
 
 rmsse = RMSSE()
@@ -872,13 +866,15 @@ class QuantileLoss(Loss):
 quantile_loss = QuantileLoss()
 
 
-class ScaledQuantileLoss(QuantileLoss):
+class ScaledQuantileLoss(Loss):
     name = "scaled_quantile_loss"
+    input_kind = "quantile"
+    _rows = QuantileLoss._rows
     needs_train = True
     ratio = True
     scale = SeasonalNaive(mae)
 
-    def __call__(  # type: ignore[override]
+    def __call__(
         self,
         df: IntoDataFrameT,
         models: Dict[str, str],
@@ -933,9 +929,6 @@ class ScaledQuantileLoss(QuantileLoss):
             seasonality=seasonality,
             q=q,
         )
-
-    def _finalize(self, g, params):  # noqa: ARG002
-        return safe_div(g["value"], g.scale, g.ctx.zero_division)
 
 
 scaled_quantile_loss = ScaledQuantileLoss()
@@ -1011,13 +1004,16 @@ class MQLoss(Loss):
 mqloss = MQLoss()
 
 
-class ScaledMQLoss(MQLoss):
+class ScaledMQLoss(Loss):
     name = "scaled_mqloss"
+    input_kind = "quantiles"
+    mask_by_component = True
+    _rows = MQLoss._rows
     needs_train = True
     ratio = True
     scale = SeasonalNaive(mae)
 
-    def __call__(  # type: ignore[override]
+    def __call__(
         self,
         df: IntoDataFrameT,
         models: Dict[str, List[str]],
@@ -1079,7 +1075,8 @@ class ScaledMQLoss(MQLoss):
         )
 
     def _finalize(self, g, params):
-        return safe_div(super()._finalize(g, params), g.scale, g.ctx.zero_division)
+        mean = MQLoss._finalize(self, g, params)
+        return safe_div(mean, g.scale, g.ctx.zero_division)
 
 
 scaled_mqloss = ScaledMQLoss()
