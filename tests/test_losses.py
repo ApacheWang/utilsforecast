@@ -1138,3 +1138,44 @@ def test_mape_zero_target_pandas_equals_polars():
     pd_res = ufl.mape(df, ["model"])["model"].item()
     pl_res = ufl.mape(pl.from_pandas(df), ["model"])["model"].item()
     np.testing.assert_allclose([pd_res, pl_res], expected)
+
+
+SUM_RATIO_ROOT_LOSSES = ["cfe", "pis", "nd", "wape", "rmse"]
+
+
+@pytest.mark.parametrize("name", SUM_RATIO_ROOT_LOSSES)
+def test_sum_ratio_root_loss_is_instance(name):
+    loss = getattr(ufl, name)
+    assert isinstance(loss, ufl.Loss)
+    assert loss.__name__ == name
+
+
+@pytest.mark.parametrize("engine", ["pandas", "polars"])
+@pytest.mark.parametrize("loss", [ufl.cfe, ufl.pis])
+def test_cfe_all_missing_is_null(engine, loss):
+    # min-count 1: a group with no valid rows is null, not 0.0
+    df = pd.DataFrame(
+        {"unique_id": ["a", "a", "b"], "y": [1.0, 2.0, 3.0], "model": [None, None, 4.0]}
+    )
+    if engine == "polars":
+        import polars as pl
+
+        df = pl.from_pandas(df)
+    res = nw.from_native(loss(df, ["model"]))["model"].to_list()
+    assert res[0] is None or np.isnan(res[0])
+    assert abs(res[1]) == 1.0
+
+
+@pytest.mark.parametrize("engine", ["pandas", "polars"])
+@pytest.mark.parametrize("loss", [ufl.nd, ufl.wape])
+def test_nd_denominator_only_rows_with_model(engine, loss):
+    # sum|y| skips the row where the model is missing: 1 / (1 + 1)
+    df = pd.DataFrame(
+        {"unique_id": ["a"] * 3, "y": [1.0, 1.0, 2.0], "m1": [2.0, 1.0, np.nan]}
+    )
+    if engine == "polars":
+        import polars as pl
+
+        df = pl.from_pandas(df)
+    res = nw.from_native(loss(df, ["m1"]))["m1"].item()
+    np.testing.assert_allclose(res, 0.5)

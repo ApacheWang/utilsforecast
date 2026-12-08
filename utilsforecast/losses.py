@@ -193,35 +193,44 @@ class MSE(Loss):
 mse = MSE()
 
 
-@_base_docstring
-def rmse(
-    df: IntoDataFrameT,
-    models: List[str],
-    id_col: str = "unique_id",
-    target_col: str = "y",
-    cutoff_col: str = "cutoff",
-) -> IntoDataFrameT:
-    """Root Mean Squared Error (RMSE)
+class RMSE(MSE):
+    name = "rmse"
 
-    RMSE measures the relative prediction
-    accuracy of a forecasting method by calculating the squared deviation
-    of the prediction and the observed value at a given time and
-    averages these devations over the length of the series.
-    Finally the RMSE will be in the same scale
-    as the original time series so its comparison with other
-    series is possible only if they share a common scale.
-    RMSE has a direct connection to the L2 norm."""
+    @_base_docstring
+    def __call__(
+        self,
+        df: IntoDataFrameT,
+        models: List[str],
+        id_col: str = "unique_id",
+        target_col: str = "y",
+        cutoff_col: str = "cutoff",
+        *,
+        skipna: bool = _DEFAULT,
+    ) -> IntoDataFrameT:
+        """Root Mean Squared Error (RMSE)
 
-    df = mse(
-        df=df,
-        models=models,
-        id_col=id_col,
-        target_col=target_col,
-        cutoff_col=cutoff_col,
-    )
-    return (
-        nw.from_native(df).with_columns(*[nw.col(m).sqrt() for m in models]).to_native()
-    )
+        RMSE measures the relative prediction
+        accuracy of a forecasting method by calculating the squared deviation
+        of the prediction and the observed value at a given time and
+        averages these devations over the length of the series.
+        Finally the RMSE will be in the same scale
+        as the original time series so its comparison with other
+        series is possible only if they share a common scale.
+        RMSE has a direct connection to the L2 norm."""
+        return self._call(
+            df,
+            models,
+            id_col=id_col,
+            target_col=target_col,
+            cutoff_col=cutoff_col,
+            skipna=skipna,
+        )
+
+    def _finalize(self, g, params):  # noqa: ARG002
+        return g["value"].sqrt()
+
+
+rmse = RMSE()
 
 
 class Bias(Loss):
@@ -257,51 +266,77 @@ class Bias(Loss):
 bias = Bias()
 
 
-@_base_docstring
-def cfe(
-    df: IntoDataFrameT,
-    models: List[str],
-    id_col: str = "unique_id",
-    target_col: str = "y",
-    cutoff_col: str = "cutoff",
-) -> IntoDataFrameT:
-    """
-    Cumulative Forecast Error (CFE)
+class CFE(Loss):
+    name = "cfe"
+    agg = "sum"
 
-    Total signed forecast error per series. Positive values mean under forecast; negative mean over forecast.
-    """
-    return _nw_agg_expr(
-        df=df,
-        models=models,
-        id_col=id_col,
-        cutoff_col=cutoff_col,
-        gen_expr=lambda m: (nw.col(m) - nw.col(target_col)).alias(m),
-        agg="sum",
-    )
+    @_base_docstring
+    def __call__(
+        self,
+        df: IntoDataFrameT,
+        models: List[str],
+        id_col: str = "unique_id",
+        target_col: str = "y",
+        cutoff_col: str = "cutoff",
+        *,
+        skipna: bool = _DEFAULT,
+    ) -> IntoDataFrameT:
+        """
+        Cumulative Forecast Error (CFE)
+
+        Total signed forecast error per series. Positive values mean under forecast; negative mean over forecast.
+        """
+        return self._call(
+            df,
+            models,
+            id_col=id_col,
+            target_col=target_col,
+            cutoff_col=cutoff_col,
+            skipna=skipna,
+        )
+
+    def _rows(self, y, pred, params):  # noqa: ARG002
+        return {"value": pred - y}
 
 
-@_base_docstring
-def pis(
-    df: IntoDataFrameT,
-    models: List[str],
-    id_col: str = "unique_id",
-    target_col: str = "y",
-    cutoff_col: str = "cutoff",
-) -> IntoDataFrameT:
-    """
-    Compute the raw Absolute Periods In Stock (PIS) for one or multiple models.
+cfe = CFE()
 
-    The PIS metric sums the absolute forecast errors per series without any scaling,
-    yielding a scale-dependent measure of bias.
-    """
-    return _nw_agg_expr(
-        df=df,
-        models=models,
-        id_col=id_col,
-        cutoff_col=cutoff_col,
-        gen_expr=lambda m: (nw.col(m) - nw.col(target_col)).abs().alias(m),
-        agg="sum",
-    )
+
+class PIS(Loss):
+    name = "pis"
+    agg = "sum"
+
+    @_base_docstring
+    def __call__(
+        self,
+        df: IntoDataFrameT,
+        models: List[str],
+        id_col: str = "unique_id",
+        target_col: str = "y",
+        cutoff_col: str = "cutoff",
+        *,
+        skipna: bool = _DEFAULT,
+    ) -> IntoDataFrameT:
+        """
+        Compute the raw Absolute Periods In Stock (PIS) for one or multiple models.
+
+        The PIS metric sums the absolute forecast errors per series without any scaling,
+        yielding a scale-dependent measure of bias.
+        """
+        return self._call(
+            df,
+            models,
+            id_col=id_col,
+            target_col=target_col,
+            cutoff_col=cutoff_col,
+            skipna=skipna,
+        )
+
+    def _rows(self, y, pred, params):  # noqa: ARG002
+        return {"value": (pred - y).abs()}
+
+
+pis = PIS()
 
 
 def spis(
@@ -566,71 +601,89 @@ def rmae(
 
 
 @_base_docstring
-def nd(
-    df: IntoDataFrameT,
-    models: List[str],
-    id_col: str = "unique_id",
-    target_col: str = "y",
-    cutoff_col: str = "cutoff",
-) -> IntoDataFrameT:
-    """Normalized Deviation (ND)
+class ND(Loss):
+    name = "nd"
+    agg = "sum"
+    ratio = True
 
-    ND measures the relative prediction
-    accuracy of a forecasting method by calculating the
-    sum of the absolute deviation of the prediction and the true
-    value at a given time and dividing it by the sum of the absolute
-    value of the ground truth."""
+    def __call__(
+        self,
+        df: IntoDataFrameT,
+        models: List[str],
+        id_col: str = "unique_id",
+        target_col: str = "y",
+        cutoff_col: str = "cutoff",
+        *,
+        skipna: bool = _DEFAULT,
+        zero_division: Optional[float] = _DEFAULT,
+    ) -> IntoDataFrameT:
+        """Normalized Deviation (ND)
 
-    def gen_expr(model):
-        return ((nw.col(target_col) - nw.col(model)).abs()).alias(model)
-
-    group_cols = _get_group_cols(df=df, id_col=id_col, cutoff_col=cutoff_col)
-
-    return (
-        nw.from_native(df)
-        .select(
-            *group_cols,
-            nw.col(target_col).abs().alias("scale"),
-            *[gen_expr(m) for m in models],
+        ND measures the relative prediction
+        accuracy of a forecasting method by calculating the
+        sum of the absolute deviation of the prediction and the true
+        value at a given time and dividing it by the sum of the absolute
+        value of the ground truth."""
+        return self._call(
+            df,
+            models,
+            id_col=id_col,
+            target_col=target_col,
+            cutoff_col=cutoff_col,
+            skipna=skipna,
+            zero_division=zero_division,
         )
-        .group_by(*group_cols)
-        .agg(nw.all().sum())
-        .select(
-            *group_cols, *[(nw.col(m) / _zero_to_nan(nw.col("scale"))) for m in models]
+
+    def _rows(self, y, pred, params):  # noqa: ARG002
+        return {"num": (y - pred).abs(), "den": y.abs()}
+
+    def _finalize(self, g, params):  # noqa: ARG002
+        return safe_div(g["num"], g["den"], g.ctx.zero_division)
+
+
+nd = ND()
+
+
+class WAPE(ND):
+    name = "wape"
+
+    @_base_docstring
+    def __call__(
+        self,
+        df: IntoDataFrameT,
+        models: List[str],
+        id_col: str = "unique_id",
+        target_col: str = "y",
+        cutoff_col: str = "cutoff",
+        *,
+        skipna: bool = _DEFAULT,
+        zero_division: Optional[float] = _DEFAULT,
+    ) -> IntoDataFrameT:
+        """Weighted Absolute Percentage Error (WAPE)
+
+        WAPE = sum(|y - ŷ|) / sum(|y|)
+
+        Unlike MAPE, which averages per-point percentage errors, WAPE normalizes
+        the total absolute error by the total absolute value of the actuals. This
+        makes it robust to zero actuals and gives more weight to higher-volume
+        points.
+
+        WAPE is mathematically identical to the Normalized Deviation (`nd`); it is
+        also known as wMAPE or the MAD/Mean ratio. It is exposed under the WAPE
+        name -- the most common name for this metric in business forecasting -- and
+        delegates to `nd`."""
+        return self._call(
+            df,
+            models,
+            id_col=id_col,
+            target_col=target_col,
+            cutoff_col=cutoff_col,
+            skipna=skipna,
+            zero_division=zero_division,
         )
-        .sort(*group_cols)
-        .to_native()
-    )
 
 
-@_base_docstring
-def wape(
-    df: IntoDataFrameT,
-    models: List[str],
-    id_col: str = "unique_id",
-    target_col: str = "y",
-    cutoff_col: str = "cutoff",
-) -> IntoDataFrameT:
-    """Weighted Absolute Percentage Error (WAPE)
-
-    WAPE = sum(|y - ŷ|) / sum(|y|)
-
-    Unlike MAPE, which averages per-point percentage errors, WAPE normalizes
-    the total absolute error by the total absolute value of the actuals. This
-    makes it robust to zero actuals and gives more weight to higher-volume
-    points.
-
-    WAPE is mathematically identical to the Normalized Deviation (`nd`); it is
-    also known as wMAPE or the MAD/Mean ratio. It is exposed under the WAPE
-    name -- the most common name for this metric in business forecasting -- and
-    delegates to `nd`."""
-    return nd(
-        df=df,
-        models=models,
-        id_col=id_col,
-        target_col=target_col,
-        cutoff_col=cutoff_col,
-    )
+wape = WAPE()
 
 
 def msse(
